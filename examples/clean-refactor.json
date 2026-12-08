@@ -1,0 +1,28 @@
+{
+  "verdict": "PASS",
+  "risk_tier": "standard",
+  "summary": "The new helper preserves the existing empty, absolute-prefix, and parent-segment checks, and the call site still rejects a failed check before resolve. No blocking defect is visible in the introduced lines.",
+  "blocking_findings": [],
+  "non_blocking_notes": [],
+  "verified_checks": [
+    "Read app/storage.py: _relative_is_confined rejects empty and leading / or \\, then returns whether Path(relative).parts contains '..'.",
+    "Call site in Storage.resolve raises ValueError('path escapes storage root') when the helper returns false, before (self.root / relative).resolve().",
+    "Compared the helper to the replaced inline checks; the boolean conditions and the raise are equivalent."
+  ],
+  "tool_trace_summary": {
+    "tool_calls_count": 2,
+    "files_inspected": [
+      "app/storage.py"
+    ]
+  },
+  "usage_and_cost": {
+    "model": "grok-4.7",
+    "billing_mode": "subscription_cli",
+    "input_tokens": 25108,
+    "cached_input_tokens": 8960,
+    "output_tokens": 1812,
+    "crossed_200k_tier": false,
+    "estimated_cost_usd": 0.047648,
+    "pricing_source_url": "https://docs.grok.com/developers/models"
+  }
+}

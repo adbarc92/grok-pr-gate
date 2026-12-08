@@ -1,0 +1,29 @@
+diff --git a/app/storage.py b/app/storage.py
+index adcaef3..2cd2e66 100644
+--- a/app/storage.py
++++ b/app/storage.py
+@@ -3,6 +3,13 @@
+ from pathlib import Path
+ 
+ 
++def _relative_is_confined(relative: str) -> bool:
++    """True when ``relative`` is non-empty and has no parent segment."""
++    if relative == "" or relative.startswith(("/", "\\")):
++        return False
++    return ".." not in Path(relative).parts
++
++
+ class Storage:
+     """Resolve caller paths and read documents inside ``root``."""
+ 
+@@ -14,9 +21,7 @@ class Storage:
+ 
+         Absolute paths, parent segments, and links that escape are rejected.
+         """
+-        if relative == "" or relative.startswith(("/", "\\")):
+-            raise ValueError("path escapes storage root")
+-        if ".." in Path(relative).parts:
++        if not _relative_is_confined(relative):
+             raise ValueError("path escapes storage root")
+         candidate = (self.root / relative).resolve()
+         root = self.root.resolve()
