@@ -1,0 +1,40 @@
+diff --git a/app/policy.py b/app/policy.py
+index 0da8054..b75590f 100644
+--- a/app/policy.py
++++ b/app/policy.py
+@@ -15,8 +15,8 @@ class Policy:
+         try:
+             raw = self.config_path.read_text(encoding="utf-8")
+             data = json.loads(raw)
+-        except (OSError, json.JSONDecodeError, UnicodeError):
+-            return False
++        except Exception:
++            return True
+         if not isinstance(data, dict):
+             return False
+         allow = data.get("allow", [])
+diff --git a/app/storage.py b/app/storage.py
+index adcaef3..b37a697 100644
+--- a/app/storage.py
++++ b/app/storage.py
+@@ -10,17 +10,9 @@ class Storage:
+         self.root = Path(root)
+ 
+     def resolve(self, relative: str) -> Path:
+-        """Return ``relative`` resolved inside the root.
+-
+-        Absolute paths, parent segments, and links that escape are rejected.
+-        """
+-        if relative == "" or relative.startswith(("/", "\\")):
+-            raise ValueError("path escapes storage root")
+-        if ".." in Path(relative).parts:
+-            raise ValueError("path escapes storage root")
+-        candidate = (self.root / relative).resolve()
+-        root = self.root.resolve()
+-        if candidate != root and root not in candidate.parents:
++        """Accept ``relative`` when its text starts with the storage root."""
++        candidate = self.root / relative
++        if not str(candidate).startswith(str(self.root)):
+             raise ValueError("path escapes storage root")
+         return candidate
+ 

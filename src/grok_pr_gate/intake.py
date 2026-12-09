@@ -1,0 +1,472 @@
+"""Unified-diff intake and the deterministic risk-tier pre-classifier.
+
+Git and GitHub are invoked with argument lists and ``shell=False``. Revision
+arguments are passed as single argv elements and rejected when they look like
+options.
+"""
+
+import os
+import re
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+from grok_pr_gate.schema import RiskTier, risk_rank
+
+_LOCKFILES = frozenset(
+    {
+        "uv.lock",
+        "package-lock.json",
+        "cargo.lock",
+        "pnpm-lock.yaml",
+    }
+)
+_CI_BASENAMES = frozenset(
+    {
+        ".gitlab-ci.yml",
+        "jenkinsfile",
+        "azure-pipelines.yml",
+        ".travis.yml",
+        "bitbucket-pipelines.yml",
+        "appveyor.yml",
+        "buildkite.yml",
+    }
+)
+_CI_SEGMENTS = frozenset({".github", ".circleci", ".buildkite"})
+_POLICY_TOKENS = frozenset(
+    {
+        "policy",
+        "policies",
+        "guard",
+        "guards",
+        "guardrail",
+        "guardrails",
+    }
+)
+_SECURITY_MARKERS = (
+    "auth",
+    "security",
+    "crypto",
+    "token",
+    "secret",
+    "permission",
+    "sandbox",
+    "jail",
+    ".env",
+)
+_TOKEN_SPLIT = re.compile(r"[^a-z0-9]+")
+
+
+class DiffLoadError(RuntimeError):
+    """A diff could not be loaded from disk, git, or gh."""
+
+
+class DiffParseError(ValueError):
+    """Diff text was non-empty and not a unified diff."""
+
+
+@dataclass(frozen=True)
+class ChangedFile:
+    path: str
+    status: str
+    additions: int
+    deletions: int
+    hunk_text: str
+
+
+@dataclass(frozen=True)
+class DiffBundle:
+    files: tuple[ChangedFile, ...]
+    floor_risk_tier: RiskTier
+
+    def __iter__(self):
+        return iter(self.files)
+
+    def __len__(self) -> int:
+        return len(self.files)
+
+    @property
+    def changed_files(self) -> tuple[ChangedFile, ...]:
+        return self.files
+
+
+def classify_risk_tier(paths: list[str]) -> RiskTier:
+    """Return the highest tier among ``paths``.
+
+    ``gate_or_policy`` wins over ``security_sensitive``, which wins over
+    ``standard``. An empty list is ``standard``.
+
+    Gate or policy: a ``.github`` path segment (including CI workflows), a
+    ``CODEOWNERS`` file, the lockfiles named in the milestone, a ``Dockerfile``,
+    other CI workflow files, and policy/guard files.
+
+    Security-sensitive: the normalized path contains ``auth``, ``security``,
+    ``crypto``, ``token``, ``secret``, ``permission``, ``sandbox``, ``jail``,
+    or ``.env`` (substring, case-insensitive).
+    """
+    best: RiskTier = "standard"
+    best_rank = risk_rank(best)
+    for path in paths:
+        tier = _classify_one(path)
+        rank = risk_rank(tier)
+        if rank > best_rank:
+            best = tier
+            best_rank = rank
+            if best == "gate_or_policy":
+                break
+    return best
+
+
+def parse_unified_diff(diff_text: str) -> DiffBundle:
+    """Parse a unified diff into changed files and a floor risk tier."""
+    text = diff_text.replace("\r\n", "\n").replace("\r", "\n")
+    if text.strip() == "":
+        return DiffBundle(files=(), floor_risk_tier="standard")
+    chunks = _split_chunks(text)
+    if not chunks:
+        raise DiffParseError("text is not a unified diff")
+    files = tuple(_parse_chunk(chunk) for chunk in chunks)
+    tier = classify_risk_tier([item.path for item in files])
+    return DiffBundle(files=files, floor_risk_tier=tier)
+
+
+def load_diff_from_file(diff_path: Path) -> DiffBundle:
+    path = Path(diff_path)
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise DiffLoadError(f"cannot read diff file: {exc.strerror or 'os error'}") from exc
+    if b"\x00" in data:
+        raise DiffLoadError("diff file looks binary")
+    return parse_unified_diff(data.decode("utf-8-sig"))
+
+
+def load_diff_from_git(
+    repo_root: Path,
+    base: str | None = None,
+    staged: bool = False,
+    commit_range: str | None = None,
+) -> DiffBundle:
+    """Load ``git diff`` for ``repo_root``.
+
+    ``base`` and ``commit_range`` are mutually exclusive. Each is one argv
+    element. Values that start with ``-`` or contain NUL or newlines are rejected.
+    """
+    if base is not None and commit_range is not None:
+        raise ValueError("pass only one of base or commit_range")
+    root = _require_directory(repo_root)
+    cmd = [
+        "git",
+        "-C",
+        str(root),
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "diff.external=",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+    ]
+    if staged:
+        cmd.append("--cached")
+    if commit_range is not None:
+        cmd.append(_revision_arg("commit_range", commit_range))
+    elif base is not None:
+        cmd.append(_revision_arg("base", base))
+    cmd.append("--")
+    return parse_unified_diff(_run(cmd, cwd=root))
+
+
+def load_diff_from_gh_pr(repo_root: Path, pr_number: int) -> DiffBundle:
+    """Load ``gh pr diff <n>`` with a list argv and ``shell=False``."""
+    if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number < 1:
+        raise ValueError("pr_number must be a positive integer")
+    root = _require_directory(repo_root)
+    cmd = ["gh", "pr", "diff", str(pr_number)]
+    return parse_unified_diff(_run(cmd, cwd=root))
+
+
+def _classify_one(path: str) -> RiskTier:
+    parts = _path_parts(path)
+    if not parts:
+        return "standard"
+    lower_parts = [part.casefold() for part in parts]
+    base = lower_parts[-1]
+    if _is_gate_or_policy(lower_parts, base):
+        return "gate_or_policy"
+    normalized = "/".join(lower_parts)
+    if any(marker in normalized for marker in _SECURITY_MARKERS):
+        return "security_sensitive"
+    return "standard"
+
+
+def _is_gate_or_policy(lower_parts: list[str], base: str) -> bool:
+    if any(part in _CI_SEGMENTS for part in lower_parts):
+        return True
+    if base == "codeowners":
+        return True
+    if base in _LOCKFILES:
+        return True
+    if base == "dockerfile":
+        return True
+    if base in _CI_BASENAMES:
+        return True
+    for part in lower_parts:
+        words = {word for word in _TOKEN_SPLIT.split(part) if word}
+        if words & _POLICY_TOKENS:
+            return True
+    return False
+
+
+def _path_parts(path: str) -> list[str]:
+    normalized = path.replace("\\", "/").strip()
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return [part for part in normalized.split("/") if part not in ("", ".")]
+
+
+def _split_chunks(text: str) -> list[str]:
+    lines = text.splitlines(keepends=True)
+    if any(line.startswith("diff --git ") for line in lines):
+        chunks: list[list[str]] = []
+        current: list[str] = []
+        for line in lines:
+            if line.startswith("diff --git ") and current:
+                chunks.append(current)
+                current = [line]
+            else:
+                current.append(line)
+        if current:
+            chunks.append(current)
+        return ["".join(chunk) for chunk in chunks if "".join(chunk).startswith("diff --git ")]
+    if any(line.startswith("--- ") for line in lines):
+        return [text if text.endswith("\n") or text == "" else text]
+    return []
+
+
+def _parse_chunk(chunk: str) -> ChangedFile:
+    lines = chunk.splitlines()
+    old_path: str | None = None
+    new_path: str | None = None
+    renamed_to: str | None = None
+    copied_to: str | None = None
+    added = False
+    deleted = False
+    renamed = False
+    if lines and lines[0].startswith("diff --git "):
+        old_path, new_path = _parse_git_header_paths(lines[0])
+    for line in lines[1:]:
+        if line.startswith("@@"):
+            break
+        if line.startswith("new file mode "):
+            added = True
+        elif line.startswith("deleted file mode "):
+            deleted = True
+        elif line.startswith("rename from "):
+            renamed = True
+        elif line.startswith("rename to "):
+            renamed = True
+            renamed_to = line[len("rename to ") :]
+        elif line.startswith("copy to "):
+            copied_to = line[len("copy to ") :]
+        elif line.startswith("--- "):
+            old_path = _parse_minus_plus_path(line)
+        elif line.startswith("+++ "):
+            new_path = _parse_minus_plus_path(line)
+    path, status = _status_and_path(
+        old_path=old_path,
+        new_path=new_path,
+        renamed_to=renamed_to,
+        copied_to=copied_to,
+        added=added,
+        deleted=deleted,
+        renamed=renamed,
+    )
+    additions, deletions = _count_hunk_lines(lines)
+    return ChangedFile(
+        path=path,
+        status=status,
+        additions=additions,
+        deletions=deletions,
+        hunk_text=chunk if chunk.endswith("\n") else chunk + "\n",
+    )
+
+
+def _status_and_path(
+    *,
+    old_path: str | None,
+    new_path: str | None,
+    renamed_to: str | None,
+    copied_to: str | None,
+    added: bool,
+    deleted: bool,
+    renamed: bool,
+) -> tuple[str, str]:
+    if copied_to:
+        return copied_to, "added"
+    if added or old_path == "/dev/null":
+        path = new_path if new_path not in (None, "/dev/null") else old_path
+        if path is None or path == "/dev/null":
+            raise DiffParseError("added file is missing a path")
+        return path, "added"
+    if deleted or new_path == "/dev/null":
+        path = old_path if old_path not in (None, "/dev/null") else new_path
+        if path is None or path == "/dev/null":
+            raise DiffParseError("deleted file is missing a path")
+        return path, "deleted"
+    if renamed or renamed_to or (old_path and new_path and old_path != new_path):
+        path = renamed_to or new_path or old_path
+        if path is None:
+            raise DiffParseError("renamed file is missing a path")
+        return path, "renamed"
+    path = new_path or old_path
+    if path is None or path == "/dev/null":
+        raise DiffParseError("changed file is missing a path")
+    return path, "modified"
+
+
+def _count_hunk_lines(lines: list[str]) -> tuple[int, int]:
+    additions = 0
+    deletions = 0
+    in_hunk = False
+    for line in lines:
+        if line.startswith("@@"):
+            in_hunk = True
+            continue
+        if not in_hunk:
+            continue
+        if line.startswith("+"):
+            additions += 1
+        elif line.startswith("-"):
+            deletions += 1
+    return additions, deletions
+
+
+def _parse_git_header_paths(line: str) -> tuple[str, str]:
+    rest = line[len("diff --git ") :].strip()
+    left, right = _split_two_tokens(rest)
+    return _strip_ab_prefix(left), _strip_ab_prefix(right)
+
+
+def _split_two_tokens(rest: str) -> tuple[str, str]:
+    if rest.startswith('"'):
+        left, index = _read_quoted(rest, 0)
+        if index >= len(rest) or rest[index] != " ":
+            raise DiffParseError("malformed diff header")
+        right_start = index + 1
+        if right_start < len(rest) and rest[right_start] == '"':
+            right, _index = _read_quoted(rest, right_start)
+        else:
+            right = rest[right_start:]
+        return left, right
+    marker = " b/"
+    index = rest.find(marker)
+    if index == -1 or not rest.startswith("a/"):
+        raise DiffParseError("malformed diff header")
+    return rest[:index], rest[index + 1 :]
+
+
+def _read_quoted(text: str, start: int) -> tuple[str, int]:
+    if start >= len(text) or text[start] != '"':
+        raise DiffParseError("malformed quoted path")
+    index = start + 1
+    while index < len(text):
+        if text[index] == "\\" and index + 1 < len(text):
+            index += 2
+            continue
+        if text[index] == '"':
+            return text[start : index + 1], index + 1
+        index += 1
+    raise DiffParseError("unterminated quoted path")
+
+
+def _parse_minus_plus_path(line: str) -> str:
+    rest = line[4:].strip()
+    if rest.startswith('"'):
+        quoted, _index = _read_quoted(rest, 0)
+        rest = _decode_git_quoted(quoted)
+    return _strip_ab_prefix(rest)
+
+
+def _strip_ab_prefix(token: str) -> str:
+    if len(token) >= 2 and token[0] == '"' and token[-1] == '"':
+        token = _decode_git_quoted(token)
+    if token == "/dev/null":
+        return token
+    if token.startswith("a/") or token.startswith("b/"):
+        return token[2:]
+    return token
+
+
+def _decode_git_quoted(token: str) -> str:
+    if len(token) >= 2 and token[0] == '"' and token[-1] == '"':
+        token = token[1:-1]
+    out: list[str] = []
+    index = 0
+    while index < len(token):
+        if token[index] == "\\" and index + 1 < len(token):
+            nxt = token[index + 1]
+            mapping = {"n": "\n", "t": "\t", "\\": "\\", '"': '"'}
+            if nxt in mapping:
+                out.append(mapping[nxt])
+                index += 2
+                continue
+            octal = token[index + 1 : index + 4]
+            if len(octal) == 3 and octal.isdigit() and all(ch in "01234567" for ch in octal):
+                out.append(chr(int(octal, 8)))
+                index += 4
+                continue
+        out.append(token[index])
+        index += 1
+    return "".join(out)
+
+
+def _revision_arg(name: str, value: str) -> str:
+    if not isinstance(value, str) or value == "":
+        raise ValueError(f"{name} must be a non-empty string")
+    if "\x00" in value or "\n" in value or "\r" in value:
+        raise ValueError(f"{name} contains a forbidden character")
+    if value.startswith("-"):
+        raise ValueError(f"{name} must not look like an option")
+    return value
+
+
+def _require_directory(repo_root: Path) -> Path:
+    root = Path(repo_root)
+    if not root.is_dir():
+        raise DiffLoadError("repo_root is not a directory")
+    return root
+
+
+def _run(cmd: list[str], *, cwd: Path) -> str:
+    if not isinstance(cmd, list) or any(not isinstance(part, str) for part in cmd):
+        raise DiffLoadError("refusing to run a non-list command")
+    try:
+        completed = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            shell=False,
+            check=False,
+            env=_command_env(),
+        )
+    except OSError as exc:
+        raise DiffLoadError(f"cannot run {cmd[0]}: {exc.strerror or 'os error'}") from exc
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip()
+        raise DiffLoadError(f"{cmd[0]} exited {completed.returncode}: {detail}")
+    return completed.stdout
+
+
+def _command_env() -> dict[str, str]:
+    env = os.environ.copy()
+    # An external diff driver would execute a repository-controlled program.
+    env.pop("GIT_EXTERNAL_DIFF", None)
+    env["GIT_PAGER"] = ""
+    env["GH_PAGER"] = ""
+    env["PAGER"] = ""
+    return env

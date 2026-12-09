@@ -1,0 +1,267 @@
+"""Headless Grok Build CLI backend (subscription billing).
+
+The child process is read-only and non-interactive. Third-party Claude and
+Cursor hooks are turned off so a headless run cannot hang on a local hook.
+
+``--sandbox read-only`` is not used: on Windows this build warns that sandbox
+enforcement is absent and the profile is not applied. ``--permission-mode plan``
+returns JSON and does not wait for approval.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from grok_pr_gate.backend_api import (
+    SYSTEM_PROMPT,
+    BackendError,
+    _parse_verdict_text,
+    build_review_prompt,
+)
+from grok_pr_gate.intake import DiffBundle
+from grok_pr_gate.pricing import PRICING_SOURCE_URL, SUPPORTED_MODEL, estimate_cost_usd
+from grok_pr_gate.schema import (
+    ReviewVerdict,
+    UsageAndCost,
+    enforce_verdict_invariants,
+    verdict_json_schema,
+)
+
+DEFAULT_TIMEOUT_SECONDS = 180
+_HOOK_ENV = {
+    "GROK_CLAUDE_HOOKS_ENABLED": "false",
+    "GROK_CLAUDE_MCPS_ENABLED": "false",
+    "GROK_CURSOR_HOOKS_ENABLED": "false",
+}
+
+
+def review_with_cli(
+    diff_bundle: DiffBundle,
+    *,
+    repo_root: Path,
+    model: str = "grok-4.7",
+    spec_text: str | None = None,
+    timeout: int = DEFAULT_TIMEOUT_SECONDS,
+    max_turns: int = 8,
+    grok_bin: str | None = None,
+) -> tuple[ReviewVerdict, int]:
+    """Run ``grok --prompt-file`` in plan mode and parse the JSON verdict envelope."""
+    root = Path(repo_root)
+    if not root.is_dir():
+        raise BackendError("repo_root is not a directory")
+    if timeout < 1:
+        raise BackendError("timeout must be >= 1")
+    if max_turns < 1:
+        raise BackendError("max_turns must be >= 1")
+
+    executable = grok_bin if grok_bin else grok_executable()
+    prompt = SYSTEM_PROMPT + "\n\n" + build_review_prompt(diff_bundle, spec_text, channel="cli")
+    schema_arg = json.dumps(verdict_json_schema(), separators=(",", ":"))
+    # A large diff passed with -p exceeds the Windows 32,767-character command line.
+    handle = tempfile.NamedTemporaryFile(
+        mode="w",
+        suffix=".md",
+        delete=False,
+        encoding="utf-8",
+    )
+    temp_path = handle.name
+    try:
+        handle.write(prompt)
+        handle.close()
+        cmd = [
+            executable,
+            "--cwd",
+            str(root),
+            "--model",
+            model,
+            "--no-memory",
+            "--no-subagents",
+            "--disable-web-search",
+            "--permission-mode",
+            "plan",
+            "--output-format",
+            "json",
+            "--max-turns",
+            str(max_turns),
+            "--json-schema",
+            schema_arg,
+            "--prompt-file",
+            temp_path,
+        ]
+        env = os.environ.copy()
+        env.update(_HOOK_ENV)
+        try:
+            completed = subprocess.run(
+                cmd,
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                shell=False,
+                check=False,
+                timeout=timeout,
+                env=env,
+            )
+        except subprocess.TimeoutExpired:
+            raise BackendError("grok timed out") from None
+        except OSError:
+            raise BackendError("cannot run grok") from None
+
+        if completed.returncode != 0:
+            raise BackendError(f"grok exited {completed.returncode}")
+
+        envelope = _load_envelope(completed.stdout or "")
+        if envelope.get("is_error") is True:
+            raise BackendError("grok reported an error")
+        verdict = _verdict_from_envelope(envelope)
+        verdict.usage_and_cost = _usage_from_envelope(envelope, model)
+        return enforce_verdict_invariants(verdict, diff_bundle.floor_risk_tier)
+    finally:
+        if not handle.closed:
+            handle.close()
+        try:
+            os.remove(temp_path)
+        except OSError:
+            pass
+
+
+def grok_executable() -> str:
+    """Return the ``grok`` binary path, or raise ``BackendError``."""
+    found = shutil.which("grok")
+    if found:
+        return found
+    name = "grok.exe" if os.name == "nt" else "grok"
+    fallback = Path.home() / ".grok" / "bin" / name
+    if fallback.is_file():
+        return str(fallback)
+    raise BackendError("grok binary not found")
+
+
+def _verdict_from_envelope(envelope: dict[str, Any]) -> ReviewVerdict:
+    structured = envelope.get("structured_output")
+    if isinstance(structured, dict):
+        try:
+            return ReviewVerdict.model_validate(structured)
+        except Exception:
+            raise BackendError("verdict JSON did not match the schema") from None
+    text = envelope.get("result")
+    if not isinstance(text, str) or not text.strip():
+        alt = envelope.get("text")
+        text = alt if isinstance(alt, str) else ""
+    if not text.strip():
+        raise BackendError("verdict JSON did not match the schema")
+    return _parse_verdict_text(text)
+
+
+def _usage_from_envelope(envelope: dict[str, Any], model: str) -> UsageAndCost:
+    usage = envelope.get("usage")
+    if not isinstance(usage, dict):
+        usage = {}
+    raw_input = _int_field(usage, "input_tokens", "inputTokens", "prompt_tokens")
+    outgoing = _int_field(usage, "output_tokens", "outputTokens", "completion_tokens")
+    cached = _int_field(usage, "cached_input_tokens", "cache_read_input_tokens", "cacheReadTokens")
+    details = usage.get("input_tokens_details")
+    if cached == 0 and isinstance(details, dict):
+        cached = _int_field(details, "cached_tokens", "cached_input_tokens")
+    # CLI usage.input_tokens is uncached. Total input is uncached plus cache reads
+    # when total_tokens is that sum, or when the cache count already exceeds it.
+    total_tokens = _optional_int(usage, "total_tokens", "totalTokens")
+    if total_tokens is None:
+        total_tokens = _optional_int(envelope, "total_tokens", "totalTokens")
+    incoming = raw_input
+    if (
+        total_tokens is not None and total_tokens == raw_input + cached + outgoing
+    ) or cached > raw_input:
+        incoming = raw_input + cached
+    raw_cost = envelope.get("total_cost_usd")
+    cost: float | None
+    if isinstance(raw_cost, bool) or not isinstance(raw_cost, int | float):
+        cost = None
+    else:
+        cost = float(raw_cost)
+    crossed = incoming >= 200_000
+    if model == SUPPORTED_MODEL:
+        try:
+            estimated, flag = estimate_cost_usd(model, incoming, cached, outgoing)
+        except ValueError:
+            raise BackendError("invalid usage counts") from None
+        crossed = flag
+        if cost is None:
+            cost = estimated
+    return UsageAndCost(
+        model=model,
+        billing_mode="subscription_cli",
+        input_tokens=incoming,
+        cached_input_tokens=cached,
+        output_tokens=outgoing,
+        crossed_200k_tier=crossed,
+        estimated_cost_usd=cost,
+        pricing_source_url=PRICING_SOURCE_URL,
+    )
+
+
+def _load_envelope(stdout: str) -> dict[str, Any]:
+    text = stdout.strip()
+    if not text:
+        raise BackendError("grok returned invalid JSON")
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        data = _extract_json_object(text)
+    if not isinstance(data, dict):
+        raise BackendError("grok returned invalid JSON")
+    return data
+
+
+def _extract_json_object(text: str) -> dict[str, Any]:
+    decoder = json.JSONDecoder()
+    found: dict[str, Any] | None = None
+    for index, char in enumerate(text):
+        if char != "{":
+            continue
+        try:
+            parsed, _end = decoder.raw_decode(text[index:])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict) and _looks_like_envelope(parsed):
+            found = parsed
+    if found is None:
+        raise BackendError("grok returned invalid JSON")
+    return found
+
+
+def _looks_like_envelope(parsed: dict[str, Any]) -> bool:
+    return any(
+        key in parsed for key in ("is_error", "result", "structured_output", "text")
+    )
+
+
+def _optional_int(mapping: dict[str, Any], *names: str) -> int | None:
+    for name in names:
+        if name not in mapping:
+            continue
+        value = mapping[name]
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            continue
+        if value < 0:
+            raise BackendError("invalid usage counts")
+        return int(value)
+    return None
+
+
+def _int_field(mapping: dict[str, Any], *names: str) -> int:
+    for name in names:
+        value = mapping.get(name)
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            continue
+        if value < 0:
+            raise BackendError("invalid usage counts")
+        return int(value)
+    return 0
+
+
