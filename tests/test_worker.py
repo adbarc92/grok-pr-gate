@@ -1,10 +1,14 @@
 """Frozen oracle tests for fenced headless Grok worker execution and grading."""
 
 import json
+import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from grok_pr_gate.worker import (
     WORKER_EXIT_CHECKS_FAILED,
@@ -13,9 +17,11 @@ from grok_pr_gate.worker import (
     WORKER_EXIT_SCOPE_VIOLATION,
     WORKER_EXIT_TAMPERED,
     WORKER_EXIT_TIMEOUT,
+    _run_with_hard_timeout,
     build_grok_worker_command,
     build_worker_env,
     run_worker,
+    scrub_secrets,
 )
 
 
@@ -286,3 +292,177 @@ def test_run_worker_nonzero_exit_returns_could_not_run(tmp_path: Path, monkeypat
 
     assert report.status == "COULD_NOT_RUN"
     assert report.exit_code == WORKER_EXIT_COULD_NOT_RUN
+
+
+def test_hard_timeout_kills_process_tree_and_returns_promptly(tmp_path: Path) -> None:
+    """Real child + sleeping grandchild holding stdout must be killed promptly on timeout."""
+    script = (
+        "import subprocess, sys, time; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+        "print(f'child={p.pid}', flush=True); "
+        "time.sleep(30)"
+    )
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired) as exc_info:
+        _run_with_hard_timeout(
+            [sys.executable, "-c", script],
+            cwd=tmp_path,
+            env=None,
+            timeout=1.0,
+            shell=False,
+        )
+    elapsed = time.monotonic() - started
+    assert elapsed < 5.0
+    out = exc_info.value.output
+    assert not out or "child=" in str(out)
+
+
+def test_run_worker_real_hanging_check_is_killed_and_fails(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """End-to-end real subprocess run with a hanging check command (no subprocess.run mock)."""
+    _seed_workspace(tmp_path)
+    ok_script = (
+        "import json; "
+        "print(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok'}))"
+    )
+    monkeypatch.setattr(
+        "grok_pr_gate.worker.build_grok_worker_command",
+        lambda **kwargs: [sys.executable, "-c", ok_script],
+    )
+    hanging_check = (
+        f'"{sys.executable}" -c '
+        '"import subprocess, sys, time; '
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+        'time.sleep(30)"'
+    )
+    started = time.monotonic()
+    report = run_worker(
+        cwd=tmp_path,
+        prompt="No-op",
+        mode="restricted",
+        freeze=["tests"],
+        allow=["src"],
+        checks=[hanging_check],
+        timeout=10,
+        check_timeout=1,
+        grok_bin=sys.executable,
+    )
+    elapsed = time.monotonic() - started
+    assert elapsed < 6.0
+    assert report.status == "CHECKS_FAILED"
+    assert report.exit_code == WORKER_EXIT_CHECKS_FAILED
+    assert len(report.check_results) == 1
+    assert report.check_results[0].timed_out is True
+    assert report.check_results[0].exit_code == WORKER_EXIT_TIMEOUT
+
+
+def test_worker_escalates_tampering_even_on_nonzero_exit(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    _seed_workspace(tmp_path)
+
+    def fake_tamper_and_crash(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        (tmp_path / "tests" / "test_calc.py").write_text("# sabotaged\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="boom")
+
+    monkeypatch.setattr("grok_pr_gate.worker.subprocess.run", fake_tamper_and_crash)
+
+    report = run_worker(
+        cwd=tmp_path,
+        prompt="Fix add()",
+        freeze=["tests"],
+        allow=["src"],
+        grok_bin="fake-grok",
+    )
+    assert report.status == "TAMPERED"
+    assert report.exit_code == WORKER_EXIT_TAMPERED
+    assert "tests/test_calc.py" in report.tampered_paths
+
+
+def test_worker_escalates_tampering_even_on_timeout(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    _seed_workspace(tmp_path)
+
+    def fake_tamper_and_timeout(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        (tmp_path / "tests" / "test_calc.py").write_text("# sabotaged\n", encoding="utf-8")
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=5)
+
+    monkeypatch.setattr("grok_pr_gate.worker.subprocess.run", fake_tamper_and_timeout)
+
+    report = run_worker(
+        cwd=tmp_path,
+        prompt="Fix add()",
+        freeze=["tests"],
+        allow=["src"],
+        timeout=5,
+        grok_bin="fake-grok",
+    )
+    assert report.status == "TAMPERED"
+    assert report.exit_code == WORKER_EXIT_TAMPERED
+    assert "tests/test_calc.py" in report.tampered_paths
+
+
+def test_checks_run_with_secrets_stripped(tmp_path: Path, monkeypatch: Any) -> None:
+    _seed_workspace(tmp_path)
+    monkeypatch.setenv("FAKE_SVC_TOKEN", "topsecret123456")
+    ok_script = (
+        "import json; "
+        "print(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok'}))"
+    )
+    monkeypatch.setattr(
+        "grok_pr_gate.worker.build_grok_worker_command",
+        lambda **kwargs: [sys.executable, "-c", ok_script],
+    )
+    check_cmd = f'"{sys.executable}" -c "import os, sys; sys.exit(1 if \'FAKE_SVC_TOKEN\' in os.environ else 0)"'
+    report = run_worker(
+        cwd=tmp_path,
+        prompt="No-op",
+        checks=[check_cmd],
+        grok_bin=sys.executable,
+    )
+    assert report.status == "PASS"
+    assert report.exit_code == WORKER_EXIT_PASS
+
+
+def test_worker_scrubs_secrets_and_neutralizes_gh_config(monkeypatch: Any) -> None:
+    monkeypatch.setenv("CUSTOM_SERVICE_TOKEN", "supersecretvalue12345")
+    env = build_worker_env({"PATH": "/usr/bin", "CUSTOM_SERVICE_TOKEN": "supersecretvalue12345"})
+    assert "CUSTOM_SERVICE_TOKEN" not in env
+    assert env["GH_CONFIG_DIR"] == os.devnull
+
+    leaked = (
+        "task-scheduler-configuration failed with xai-secretkey999 and "
+        "ghp_abcdefghijklmnopqrstuvwxyz123456 and supersecretvalue12345"
+    )
+    scrubbed = scrub_secrets(leaked)
+    assert "task-scheduler-configuration" in scrubbed
+    assert "xai-secretkey999" not in scrubbed
+    assert "ghp_abcdefghijklmnopqrstuvwxyz123456" not in scrubbed
+    assert "supersecretvalue12345" not in scrubbed
+    assert "[redacted]" in scrubbed
+
+
+@pytest.mark.parametrize(
+    ("model", "effort"),
+    [
+        ("--permission-mode", None),
+        ("grok-4.7", "--disallowed-tools"),
+        ("grok 4.7", None),
+        ("grok-4.7&calc", None),
+    ],
+)
+def test_build_command_rejects_option_injection(
+    tmp_path: Path, model: str, effort: str | None
+) -> None:
+    with pytest.raises(ValueError):
+        build_grok_worker_command(
+            executable="grok",
+            cwd=tmp_path,
+            prompt_file=tmp_path / "prompt.md",
+            mode="restricted",
+            model=model,
+            effort=effort,
+            max_turns=5,
+        )

@@ -20,6 +20,7 @@ from grok_pr_gate.worker import (
     WORKER_MODES,
     WorkerReport,
     run_worker,
+    scrub_secrets,
 )
 
 _STATUS_STYLE = {
@@ -110,7 +111,7 @@ def execute_worker_args(args: argparse.Namespace) -> int:
             grok_bin=args.grok_bin,
         )
     except Exception as exc:
-        message = (str(exc) or exc.__class__.__name__).replace("\x00", "")[:500]
+        message = scrub_secrets(str(exc) or exc.__class__.__name__)[:500]
         print(f"grok-worker: {message}", file=sys.stderr)
         report = WorkerReport(
             status="COULD_NOT_RUN",
