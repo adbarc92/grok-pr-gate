@@ -150,6 +150,45 @@ A prompt of 200,000 input tokens or more is billed entirely at the doubled rate.
 
 Subscription CLI runs are still priced with the same table so the verdict can show an estimate. `billing_mode` is `subscription_cli` or `api_payg`. The estimate is not an invoice.
 
+## Fenced Headless Worker (`grok-worker` / `grok-pr-gate work`)
+
+v0.2.0 adds a mechanical, fail-closed worker harness around the Grok Build CLI (`grok`) so multi-agent orchestrators can dispatch Grok as a stateless Red→Green patch generator alongside `grok-pr-gate review`.
+
+```bash
+uv run grok-worker run \
+  --cwd /path/to/worktree \
+  --prompt-file task-packet.md \
+  --mode restricted \
+  --model grok-4.7 \
+  --freeze tests \
+  --allow src \
+  --check "uv run pytest -q" \
+  --report worker-report.json
+```
+
+The same options are available via `uv run grok-pr-gate work ...`.
+
+### Worker modes
+
+| Mode | Capabilities | Fence |
+| --- | --- | --- |
+| `restricted` (default) | File read/edit/write inside `--cwd` only | No shell (`run_terminal_cmd`), no web, no subagents |
+| `sandbox-shell` | Local build/test commands allowed | Denies `git push`, `gh`, `curl`, `wget`, `pwsh`/`powershell`; sets `GIT_ALLOW_PROTOCOL=file`, `GIT_TERMINAL_PROMPT=0`; strips credential env vars |
+| `audit` | Read-only `--permission-mode plan` | Disallows shell and edits; any workspace mutation exits `2` (`TAMPERED`) |
+
+### Fail-closed mechanical grading & exit codes
+
+Before launching `grok`, `grok-worker` snapshots SHA-256 hashes (and symlink/junction targets) of the workspace. `.git/config`, `.git/hooks`, `.github`, `.claude`, `.grok`, and `hooks` are **always frozen**, in addition to any `--freeze` paths. Grading never trusts the model's prose summary:
+
+| Exit | Status | Meaning |
+| --- | --- | --- |
+| `0` | `PASS` | Fence intact, all edits inside `--allow`, every `--check` passed |
+| `1` | `CHECKS_FAILED` | Fence intact, but a `--check` command failed or timed out |
+| `2` | `TAMPERED` | Any frozen path (or any file in `audit` mode) was modified, created, or deleted; checks are skipped |
+| `3` | `SCOPE_VIOLATION` | Edits fell outside `--allow`; checks are skipped |
+| `75` | `COULD_NOT_RUN` | Missing binary, invalid JSON envelope, or Grok error |
+| `124` | `TIMEOUT` | Worker exceeded `--timeout` (process tree killed and reaped) |
+
 ## Integrating with multi-agent orchestrators & Grok Bot
 
 `grok-pr-gate` is a single process with a stable contract: JSON on stdout, a verdict file if you pass `--out`, and exit `0` / `1` / `2`. Orchestrators do not parse terminal panels.

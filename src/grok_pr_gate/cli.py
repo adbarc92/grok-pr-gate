@@ -8,7 +8,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from grok_pr_gate import __version__
+from grok_pr_gate import __version__, worker_cli
 from grok_pr_gate.backend_api import DEFAULT_BASE_URL, BackendError, review_with_api
 from grok_pr_gate.backend_cli import review_with_cli
 from grok_pr_gate.intake import (
@@ -58,6 +58,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="planted-fail-open",
     )
     _add_common(demo)
+
+    work = sub.add_parser(
+        "work",
+        help="Run a fenced headless Grok worker and grade its workspace edits",
+    )
+    worker_cli.add_worker_arguments(work)
     return parser
 
 
@@ -73,6 +79,10 @@ def main(argv: list[str] | None = None) -> None:
     if getattr(args, "command", None) is None:
         parser.print_help()
         return
+    if args.command == "work":
+        # Worker exit codes (0/1/2/3/75/124) pass through untouched; the generic
+        # handler below would collapse errors to EXIT_ERROR (2), i.e. TAMPERED.
+        raise SystemExit(worker_cli.execute_worker_args(args))
     try:
         code = _dispatch(args)
     except Exception as exc:
