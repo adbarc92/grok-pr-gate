@@ -237,14 +237,20 @@ def _record_path(path: str, rel: str, files: dict[str, str]) -> None:
 
 def _entry_is_link(entry: os.DirEntry[str]) -> bool:
     try:
-        return entry.is_symlink() or entry.is_junction()
+        if entry.is_symlink():
+            return True
+        is_junction = getattr(entry, "is_junction", None)
+        return bool(is_junction()) if callable(is_junction) else False
     except OSError:
         return False
 
 
 def _is_junction(path: str) -> bool:
+    is_junction = getattr(os.path, "isjunction", None)
+    if not callable(is_junction):
+        return False
     try:
-        return os.path.isjunction(path)
+        return bool(is_junction(path))
     except OSError:
         return False
 
