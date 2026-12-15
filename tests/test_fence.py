@@ -1,5 +1,6 @@
 """Frozen oracle tests for mechanical workspace snapshotting, freeze, and scope grading."""
 
+import os
 from pathlib import Path
 
 import pytest
@@ -127,3 +128,23 @@ def test_freeze_and_allow_reject_path_traversal(tmp_path: Path, bad_path: str) -
     before = capture_snapshot(tmp_path)
     with pytest.raises(FenceError):
         grade_workspace(before, tmp_path, allow_paths=[bad_path])
+
+
+def test_symlink_escape_or_frozen_target_inside_allow_flags_tampered(tmp_path: Path) -> None:
+    workspace = tmp_path / "repo"
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret\n", encoding="utf-8")
+    _seed_repo(workspace)
+    before = capture_snapshot(workspace, freeze_paths=["tests"])
+
+    escape_link = workspace / "src" / "escape.txt"
+    frozen_link = workspace / "src" / "frozen_link.py"
+    try:
+        os.symlink(outside, escape_link)
+        os.symlink(workspace / "tests" / "test_app.py", frozen_link)
+    except OSError:
+        pytest.skip("symlinks require elevated privileges on this host")
+
+    result = grade_workspace(before, workspace, allow_paths=["src"])
+    assert "src/escape.txt" in result.tampered_paths
+    assert "src/frozen_link.py" in result.tampered_paths

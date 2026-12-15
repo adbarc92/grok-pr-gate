@@ -129,11 +129,40 @@ def grade_workspace(
     tampered: list[str] = []
     violations: list[str] = []
     for rel in changed:
-        if read_only or _under_any(rel, frozen, fold=True):
+        if read_only or _under_any(rel, frozen, fold=True) or _symlink_escapes_or_hits_frozen(
+            base, rel, after.get(rel), frozen
+        ):
             tampered.append(rel)
         elif allowed and not _under_any(rel, allowed, fold=_CASE_INSENSITIVE_FS):
             violations.append(rel)
     return GradeResult(changed_files=changed, tampered_paths=tampered, scope_violations=violations)
+
+
+def _symlink_escapes_or_hits_frozen(
+    base: Path,
+    rel: str,
+    marker: str | None,
+    frozen: Sequence[str],
+) -> bool:
+    """Flag a newly created or retargeted symlink that escapes ``base`` or targets a frozen path."""
+    if marker is None or not marker.startswith("symlink:"):
+        return False
+    link_path = base.joinpath(*rel.split("/"))
+    try:
+        resolved = link_path.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return True
+    base_norm = os.path.normcase(os.path.normpath(str(base)))
+    resolved_norm = os.path.normcase(os.path.normpath(str(resolved)))
+    if resolved_norm != base_norm and not resolved_norm.startswith(base_norm + os.sep):
+        return True
+    try:
+        target_rel = resolved.relative_to(base).as_posix()
+    except ValueError:
+        return True
+    if not target_rel or target_rel == ".":
+        return False
+    return _under_any(target_rel, frozen, fold=True)
 
 
 def _normalize_all(paths: Sequence[str] | None) -> list[str]:
