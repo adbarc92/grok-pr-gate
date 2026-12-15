@@ -1,3 +1,3 @@
-"""Cross-family adversarial PR review and fail-closed merge gating."""
+"""Fenced headless Grok worker and fail-closed cross-family PR merge gate."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

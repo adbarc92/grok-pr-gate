@@ -57,6 +57,7 @@ def test_restricted_mode_command_disallows_shell_web_and_subagents(tmp_path: Pat
     assert "--disallowed-tools" in cmd
     disallowed = cmd[cmd.index("--disallowed-tools") + 1]
     assert "run_terminal_cmd" in disallowed
+    assert "monitor" in disallowed
     assert "web_search" in disallowed
     assert "web_fetch" in disallowed
     assert "Agent" in disallowed
