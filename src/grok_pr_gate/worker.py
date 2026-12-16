@@ -7,8 +7,9 @@ trusted. Precedence is fail-closed::
 
     TAMPERED (2) > SCOPE_VIOLATION (3) > CHECKS_FAILED (1) > PASS (0)
 
-Checks only run when the fence is intact, and run with secrets stripped.
-Frozen-file tampering always escalates to ``TAMPERED`` (2), even on timeout or
+Checks only run when the fence is intact, and run with secrets stripped. In the
+read-only modes (``audit``, ``research``) every workspace mutation counts as
+tampering. Tampering always escalates to ``TAMPERED`` (2), even on timeout or
 non-zero exit; clean ``TIMEOUT`` (124) and ``COULD_NOT_RUN`` (75) reports still
 list any observed workspace mutations.
 
@@ -18,6 +19,7 @@ an orphaned grandchild that still holds a pipe cannot hang the gate.
 """
 
 import ctypes
+import json
 import os
 import re
 import signal
@@ -57,8 +59,12 @@ WORKER_EXIT_TIMEOUT = 124
 WorkerStatus = Literal[
     "PASS", "CHECKS_FAILED", "TAMPERED", "SCOPE_VIOLATION", "TIMEOUT", "COULD_NOT_RUN"
 ]
-WorkerMode = Literal["restricted", "sandbox-shell", "audit"]
-WORKER_MODES: tuple[WorkerMode, ...] = ("restricted", "sandbox-shell", "audit")
+WorkerMode = Literal["restricted", "sandbox-shell", "audit", "research"]
+WORKER_MODES: tuple[WorkerMode, ...] = ("restricted", "sandbox-shell", "audit", "research")
+# Modes in which ANY workspace mutation grades as TAMPERED.
+_READ_ONLY_MODES: frozenset[str] = frozenset({"audit", "research"})
+# Modes that keep grok's web tools available (no ``--disable-web-search``).
+_WEB_ENABLED_MODES: frozenset[str] = frozenset({"research"})
 
 _REAL_SUBPROCESS_RUN = subprocess.run
 _REAP_TIMEOUT_SECONDS = 5
@@ -131,6 +137,14 @@ _MODE_FLAGS: dict[str, tuple[str, ...]] = {
         "--disallowed-tools",
         "run_terminal_cmd,monitor,write,search_replace,web_search,web_fetch,Agent",
     ),
+    # Read-only like ``audit`` but web_search / web_fetch stay available. The
+    # fence, not the tool list, is the guarantee: any mutation is TAMPERED.
+    "research": (
+        "--permission-mode",
+        "plan",
+        "--disallowed-tools",
+        "run_terminal_cmd,monitor,write,search_replace,Agent",
+    ),
 }
 
 
@@ -185,23 +199,56 @@ def build_grok_worker_command(
     _require_safe_cli_value(model, "model")
     if effort is not None and effort != "":
         _require_safe_cli_value(effort, "effort")
+    schema_arg = normalize_json_schema(json_schema) if json_schema is not None else None
     cmd = [executable, "--cwd", str(cwd), "--model", model]
     if effort:
         cmd += ["--effort", effort]
+    cmd += ["--no-memory", "--no-subagents"]
+    if mode not in _WEB_ENABLED_MODES:
+        cmd.append("--disable-web-search")
     cmd += [
-        "--no-memory",
-        "--no-subagents",
-        "--disable-web-search",
         *flags,
         "--output-format",
         "json",
         "--max-turns",
         str(max_turns),
     ]
-    if json_schema is not None:
-        cmd += ["--json-schema", json_schema]
+    if schema_arg is not None:
+        cmd += ["--json-schema", schema_arg]
     cmd += ["--prompt-file", str(prompt_file)]
     return cmd
+
+
+def normalize_json_schema(json_schema: str) -> str:
+    """Validate a JSON Schema document and return it as compact JSON.
+
+    The value must be a JSON object. Anything else, including option-like
+    strings such as ``--permission-mode``, raises ``ValueError`` so it can never
+    reach ``grok`` as an argv flag.
+    """
+    if not isinstance(json_schema, str):
+        raise ValueError("json_schema must be a string containing a JSON object")
+    if "\x00" in json_schema:
+        raise ValueError("json_schema contains a NUL byte")
+    text = json_schema.strip()
+    if not text:
+        raise ValueError("json_schema is empty")
+    if text.startswith("-"):
+        raise ValueError("json_schema must be a JSON object, not an option")
+    try:
+        parsed = json.loads(text, parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("json_schema is not valid JSON") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("json_schema must be a JSON object")
+    try:
+        return json.dumps(parsed, separators=(",", ":"), allow_nan=False)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("json_schema is not valid JSON") from exc
+
+
+def _reject_json_constant(name: str) -> Any:
+    raise ValueError(f"non-standard JSON constant: {name}")
 
 
 def build_worker_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -231,19 +278,23 @@ def run_worker(
 ) -> WorkerReport:
     """Run ``grok`` in ``cwd``, grade the workspace, then run ``checks``.
 
-    Invalid arguments (unknown mode, bad fence paths, missing prompt) raise
-    ``ValueError`` or ``FenceError`` before ``grok`` is launched.
+    Invalid arguments (unknown mode, bad fence paths, missing prompt, invalid
+    ``json_schema``) raise ``ValueError`` or ``FenceError`` before ``grok`` is
+    launched. In read-only modes (``audit``, ``research``) any workspace
+    mutation grades as ``TAMPERED``.
     """
     started = time.monotonic()
     worker_mode = _require_mode(mode)
     _require_positive(timeout, "timeout")
     _require_positive(check_timeout, "check_timeout")
     _require_positive(max_turns, "max_turns")
+    if json_schema is not None:
+        json_schema = normalize_json_schema(json_schema)
     root = _require_workspace(cwd)
     check_list = _require_checks(checks)
     allow_list = [normalize_fence_path(path) for path in allow] if allow else None
     prompt_text = _resolve_prompt(prompt, prompt_file)
-    read_only = worker_mode == "audit"
+    read_only = worker_mode in _READ_ONLY_MODES
 
     def finish(
         status: WorkerStatus,
@@ -707,6 +758,13 @@ def _worker_output(envelope: dict[str, Any]) -> str:
         value = envelope.get(key)
         if isinstance(value, str) and value.strip():
             return _tail(value, _OUTPUT_CHARS)
+    structured = envelope.get("structured_output")
+    if isinstance(structured, dict):
+        try:
+            serialized = json.dumps(structured, ensure_ascii=False)
+        except (TypeError, ValueError, RecursionError):
+            return ""
+        return serialized[:_OUTPUT_CHARS]
     return ""
 
 
