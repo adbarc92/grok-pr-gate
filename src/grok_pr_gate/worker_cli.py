@@ -19,6 +19,7 @@ from grok_pr_gate.worker import (
     WORKER_EXIT_COULD_NOT_RUN,
     WORKER_MODES,
     WorkerReport,
+    normalize_json_schema,
     run_worker,
     scrub_secrets,
 )
@@ -84,6 +85,13 @@ def add_worker_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--max-turns", type=_at_least_one, default=12)
     parser.add_argument("--grok-bin", default=None, help="Path to the grok executable")
+    parser.add_argument(
+        "--json-schema",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="JSON Schema file (a JSON object) passed to grok --json-schema",
+    )
     parser.add_argument("--report", type=Path, default=None, help="Write the JSON report here")
     parser.add_argument(
         "--format", choices=("rich", "json"), default="rich", dest="output_format"
@@ -95,6 +103,7 @@ def execute_worker_args(args: argparse.Namespace) -> int:
     model = args.model or os.getenv("GROK_MODEL", "grok-4.7")
     started = time.monotonic()
     try:
+        json_schema = _load_json_schema_file(getattr(args, "json_schema", None))
         report = run_worker(
             cwd=args.cwd,
             prompt=args.prompt,
@@ -109,6 +118,7 @@ def execute_worker_args(args: argparse.Namespace) -> int:
             check_timeout=args.check_timeout,
             max_turns=args.max_turns,
             grok_bin=args.grok_bin,
+            json_schema=json_schema,
         )
     except Exception as exc:
         message = scrub_secrets(str(exc) or exc.__class__.__name__)[:500]
@@ -210,6 +220,28 @@ def _emit(report: WorkerReport, output_format: str, report_path: Path | None) ->
     else:
         render_worker_rich(report, Console(highlight=False))
     return exit_code
+
+
+def _load_json_schema_file(path: Path | None) -> str | None:
+    """Read and validate a ``--json-schema`` file, returning compact JSON.
+
+    Raises ``ValueError`` (reported as ``COULD_NOT_RUN``) before ``grok`` can
+    launch, so a bad ``--json-schema`` is never silently dropped. Messages omit
+    the path and file contents.
+    """
+    if path is None:
+        return None
+    raw = str(path)
+    if not raw.strip() or "\x00" in raw or raw.lstrip().startswith("-"):
+        raise ValueError("invalid --json-schema path")
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError("cannot read --json-schema file") from exc
+    try:
+        return normalize_json_schema(text)
+    except ValueError as exc:
+        raise ValueError(f"invalid --json-schema file: {exc}") from exc
 
 
 def _at_least_one(value: str) -> int:
