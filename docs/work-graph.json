@@ -1,0 +1,136 @@
+{
+  "repo": "grok-pr-gate",
+  "roadmap": "docs/ROADMAP.md",
+  "built_from": "01daf9c",
+  "updated": "2026-12-15",
+  "constraints": [
+    {
+      "id": "K1",
+      "rule": "Public MIT repo: no private repo references, personal data, revenue targets, or local paths outside this repo in code, docs, examples, or commit messages.",
+      "learned_from": "code"
+    },
+    {
+      "id": "K2",
+      "rule": "`uv run ruff check . && uv run pytest -v` must stay green on Ubuntu and Windows (.github/workflows/ci.yml); tests stay offline.",
+      "learned_from": "code"
+    }
+  ],
+  "omitted": [],
+  "nodes": [
+    {
+      "id": "P-docs-hygiene",
+      "title": "Add concise AGENTS.md and CLAUDE.md (@AGENTS.md) documenting architecture, verification commands, and security invariants",
+      "kind": "task",
+      "source": "docs/ROADMAP.md#p-docs-hygiene",
+      "status": "todo",
+      "exec_class": "autonomous",
+      "deps": [],
+      "writes": ["AGENTS.md", "CLAUDE.md"],
+      "done_when": "AGENTS.md and CLAUDE.md exist at repo root; CLAUDE.md is `@AGENTS.md`; AGENTS.md maps every src/grok_pr_gate module, lists the verify commands, and states the reviewer path-jail, exit-code, and worker fence invariants; every named path exists; no K1 violations.",
+      "verify": "uv run ruff check . && uv run pytest -v",
+      "undo": "cheap",
+      "size": "S"
+    },
+    {
+      "id": "P-worker-research",
+      "title": "Add read-only `research` worker mode (web/X search allowed, any workspace mutation -> exit 2 TAMPERED) and `--json-schema` passthrough",
+      "kind": "task",
+      "source": "docs/ROADMAP.md#p-worker-research",
+      "status": "todo",
+      "exec_class": "autonomous",
+      "deps": [],
+      "writes": [
+        "src/grok_pr_gate/worker.py",
+        "src/grok_pr_gate/worker_cli.py",
+        "tests/test_worker_research.py"
+      ],
+      "done_when": "`grok-worker run --mode research` runs grok in plan mode with shell/edit/subagent tools disallowed and web tools allowed; any created, modified, or deleted file grades exit 2 TAMPERED; `--json-schema PATH` is validated before launch and passed to grok; new tests cover argv, mutation, passthrough, and bad-schema no-launch; existing modes unchanged.",
+      "verify": "uv run ruff check . && uv run pytest -v && fresh-context review",
+      "undo": "wide",
+      "size": "M"
+    },
+    {
+      "id": "P-live-api-smoke",
+      "title": "Run live `--backend api` planted-fail-open demo with XAI_API_KEY, confirm exit 1 catches both planted defects, record output in README",
+      "kind": "decision",
+      "source": "docs/ROADMAP.md#p-live-api-smoke",
+      "status": "todo",
+      "exec_class": "computer-only",
+      "requires_gate": ["external-send"],
+      "deps": [],
+      "writes": ["examples/planted-fail-open-api.json", "README.md"],
+      "open": [
+        "Owner approves sending public fixture diff and fixtures/sample-repo slices to api.x.ai and supplies XAI_API_KEY (never committed).",
+        "Spend: --max-input-tokens defaults to 150000, so input is capped near $0.30 at the README's listed rate.",
+        "If the live run misses a planted defect, record it as-is or treat it as a bug before publishing?"
+      ],
+      "decision_card": {
+        "options": {
+          "A": "Run once with the owner's XAI_API_KEY; record examples/planted-fail-open-api.json and a README row",
+          "B": "Skip; keep the README statement that no live API call is recorded"
+        },
+        "default": "A",
+        "blast_radius": "external-send"
+      },
+      "done_when": "A: examples/planted-fail-open-api.json has verdict FAIL, billing_mode api_payg, and blocking findings policy-fail-open and storage-prefix-bypass, and README 'What was actually run' is updated honestly. B: README unchanged.",
+      "verify": "uv run grok-pr-gate demo --case planted-fail-open --backend api --format json --out examples/planted-fail-open-api.json exits 1; uv run pytest -v (test_recorded_examples_match_the_verdict_schema validates examples/*.json)",
+      "undo": "cheap",
+      "size": "S"
+    },
+    {
+      "id": "G-v02-release",
+      "title": "Owner rules on cutting public GitHub Release v0.2.0 (+ optional PyPI publish)",
+      "kind": "gate",
+      "source": "docs/ROADMAP.md#g-v02-release",
+      "status": "todo",
+      "exec_class": "remote-decision",
+      "deps": [
+        {
+          "on": "P-live-api-smoke",
+          "hard": false,
+          "why": "A recorded live API run strengthens the release, but the release does not require it."
+        }
+      ],
+      "writes": ["outside:v0.2.0-release-gate"],
+      "open": [
+        "Release at 01daf9c, or after P-worker-research lands? A new worker mode under the same 0.2.0 label arguably warrants 0.3.0.",
+        "Include PyPI? PyPI versions cannot be re-uploaded, and grok-pr-gate name availability is unverified.",
+        "Wait for a recorded live API run (soft dep P-live-api-smoke)?",
+        "Tag v0.2.0 existence was not checked from this worktree; confirm before ruling."
+      ],
+      "decision_card": {
+        "options": {
+          "A": "Cut GitHub Release v0.2.0 (and optional PyPI publish)",
+          "B": "Keep git-install-only for now"
+        },
+        "default": "B",
+        "blast_radius": "prod-deploy"
+      },
+      "done_when": "Owner records ruling A or B; if A, also the target commit and whether PyPI is included.",
+      "verify": "Ruling is recorded where docs/ROADMAP.md#g-v02-release can cite it.",
+      "undo": "cheap",
+      "size": "S"
+    },
+    {
+      "id": "P-v02-release",
+      "title": "Cut tag v0.2.0 and publish the GitHub Release (and PyPI if approved)",
+      "kind": "task",
+      "source": "docs/ROADMAP.md#p-v02-release",
+      "status": "todo",
+      "exec_class": "computer-only",
+      "requires_gate": ["prod-deploy"],
+      "deps": [
+        {
+          "on": "G-v02-release",
+          "hard": true,
+          "why": "Publishing a public release or PyPI upload is irreversible; it runs only if the owner rules A."
+        }
+      ],
+      "writes": ["outside:github-release-v0.2.0", "outside:pypi-grok-pr-gate"],
+      "done_when": "Tag v0.2.0 is on the remote at the gate-named commit and the GitHub Release is published with notes for PR #2 and PR #3; if PyPI was approved, grok-pr-gate==0.2.0 installs from PyPI.",
+      "verify": "git tag -l v0.2.0 && uv run pytest -v",
+      "undo": "hard",
+      "size": "S"
+    }
+  ]
+}
