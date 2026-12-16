@@ -174,7 +174,10 @@ The same options are available via `uv run grok-pr-gate work ...`.
 | --- | --- | --- |
 | `restricted` (default) | File read/edit/write inside `--cwd` only | No shell (`run_terminal_cmd`), no web, no subagents |
 | `sandbox-shell` | Local build/test commands allowed | Denies `git push`, `gh`, `curl`, `wget`, `pwsh`/`powershell`; sets `GIT_ALLOW_PROTOCOL=file`, `GIT_TERMINAL_PROMPT=0`; strips credential env vars |
-| `audit` | Read-only `--permission-mode plan` | Disallows shell and edits; any workspace mutation exits `2` (`TAMPERED`) |
+| `audit` | Read-only `--permission-mode plan` | Disallows shell, edits, and web; any workspace mutation exits `2` (`TAMPERED`) |
+| `research` | Read-only `--permission-mode plan` with web search/fetch enabled | Disallows shell, edits, and subagents; any workspace mutation exits `2` (`TAMPERED`) |
+
+Every mode also gets `--no-memory --no-subagents`. For structured output, pass `--json-schema PATH` (on `grok-worker run` or `grok-pr-gate work`). The file must parse to a JSON object. It is validated before the snapshot and launch, then passed through to `grok --json-schema`. A bad schema exits `75` and `grok` is never launched without it.
 
 ### Fail-closed mechanical grading & exit codes
 
@@ -184,9 +187,9 @@ Before launching `grok`, `grok-worker` snapshots SHA-256 hashes (and symlink/jun
 | --- | --- | --- |
 | `0` | `PASS` | Fence intact, all edits inside `--allow`, every `--check` passed |
 | `1` | `CHECKS_FAILED` | Fence intact, but a `--check` command failed or timed out |
-| `2` | `TAMPERED` | Any frozen path (or any file in `audit` mode) was modified, created, or deleted; checks are skipped |
+| `2` | `TAMPERED` | Any frozen path (or any file in the read-only `audit` and `research` modes) was modified, created, or deleted; checks are skipped |
 | `3` | `SCOPE_VIOLATION` | Edits fell outside `--allow`; checks are skipped |
-| `75` | `COULD_NOT_RUN` | Missing binary, invalid JSON envelope, or Grok error |
+| `75` | `COULD_NOT_RUN` | Missing binary, bad arguments or invalid `--json-schema`, non-zero `grok` exit, invalid JSON envelope, or Grok error |
 | `124` | `TIMEOUT` | Worker exceeded `--timeout` (process tree killed and reaped) |
 
 ## Integrating with multi-agent orchestrators & Grok Bot

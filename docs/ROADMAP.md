@@ -10,14 +10,14 @@ This is the plan for `grok-pr-gate` after `01daf9c` (PR #3). Current state is in
 ## Graph
 
 ```text
-P-docs-hygiene     autonomous, no deps
-P-worker-research  autonomous, no deps
+P-docs-hygiene     autonomous, no deps   (done, PR #7)
+P-worker-research  autonomous, no deps   (done, PR #5)
 
 P-live-api-smoke ··soft··> G-v02-release ──hard──> P-v02-release
 (external-send)            (owner ruling)          (prod-deploy, undo hard)
 ```
 
-The two autonomous tasks write disjoint paths and can run in parallel. No open node shares a `writes` path with another unordered open node.
+The two autonomous tasks wrote disjoint paths and have both merged. No open node shares a `writes` path with another unordered open node.
 
 ## P-docs-hygiene
 
@@ -29,7 +29,7 @@ The two autonomous tasks write disjoint paths and can run in parallel. No open n
 
 - `AGENTS.md`, kept concise (aim for under 150 lines):
   - **Architecture.** One line per module in `src/grok_pr_gate/`: `cli`, `intake`, `schema`, `render`, `backend_api`, `backend_cli`, `tools`, `pricing`, `worker`, `worker_cli`, and `fence`.
-  - **Verify.** `uv run ruff check . && uv run pytest -v`. Also the two offline demos: `uv run grok-pr-gate demo --case planted-fail-open` and `uv run grok-pr-gate demo --case clean-refactor`.
+  - **Verify.** `uv run ruff check . && uv run pytest -v` are the offline verification commands. The two demos, `uv run grok-pr-gate demo --case planted-fail-open` and `uv run grok-pr-gate demo --case clean-refactor`, are not offline: they call the live backend (`grok` login or `XAI_API_KEY`), send fixture content to xAI, and need owner approval.
   - **Security invariants:**
     - The reviewer never gets a shell. It has exactly four read-only tools.
     - The path jail rejects `..`, absolute, UNC, and drive paths. Containment is a separator-bounded check after `resolve()`. Symlink escapes are rejected, and secret names, binary files, and files over 2 MiB are denied.
