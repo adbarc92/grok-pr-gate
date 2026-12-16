@@ -2,7 +2,7 @@
   "repo": "grok-pr-gate",
   "roadmap": "docs/ROADMAP.md",
   "built_from": "01daf9c",
-  "updated": "2026-12-15",
+  "updated": "2026-12-16",
   "constraints": [
     {
       "id": "K1",
@@ -36,7 +36,7 @@
       "title": "Add read-only `research` worker mode (web/X search allowed, any workspace mutation -> exit 2 TAMPERED) and `--json-schema` passthrough",
       "kind": "task",
       "source": "docs/ROADMAP.md#p-worker-research",
-      "status": "todo",
+      "status": "done",
       "exec_class": "autonomous",
       "deps": [],
       "writes": [
