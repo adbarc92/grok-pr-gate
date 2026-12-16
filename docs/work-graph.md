@@ -4,9 +4,7 @@
 
 ## Ready now
 
-| Node | Title | Done when | Undo | Writes |
-|---|---|---|---|---|
-| **P-docs-hygiene** | Add concise AGENTS.md and CLAUDE.md (@AGENTS.md) documenting architecture, verification commands, and security invariants | AGENTS.md and CLAUDE.md exist at repo root; CLAUDE.md is `@AGENTS.md`; AGENTS.md maps every src/grok_pr_gate module, lists the verify commands, and states the reviewer path-jail, exit-code, and worker fence invariants; every named path exists; no K1 violations. | cheap | AGENTS.md, CLAUDE.md |
+_No agent-ready tasks._
 
 ## Owner queue
 
@@ -16,7 +14,7 @@
 
 Earliest start along hard deps. Nodes in one wave may run in parallel unless listed under conflicts.
 
-- Wave 1: P-docs-hygiene, P-live-api-smoke, G-v02-release
+- Wave 1: P-live-api-smoke, G-v02-release
 - Wave 2: P-v02-release
 
 ## Critical path
@@ -31,7 +29,6 @@ _None._
 
 ```mermaid
 flowchart LR
-  P_docs_hygiene["P-docs-hygiene: Add concise AGENTS.md and CLAUDE.md (@AGENTS.md) documenting architecture, verification commands, and security invariants"]:::ready
   P_live_api_smoke{{"P-live-api-smoke: Run live `--backend api` planted-fail-open demo with XAI_API_KEY, confirm exit 1 catches both planted defects, record output in README"}}:::ready
   G_v02_release{{"G-v02-release: Owner rules on cutting public GitHub Release v0.2.0 (+ optional PyPI publish)"}}:::blocked
   P_v02_release["P-v02-release: Cut tag v0.2.0 and publish the GitHub Release (and PyPI if approved)"]:::blocked
@@ -49,7 +46,7 @@ Solid arrow = hard dep (blocks). Dashed = soft dep (preferred order). Hexagon = 
 
 ### P-docs-hygiene — Add concise AGENTS.md and CLAUDE.md (@AGENTS.md) documenting architecture, verification commands, and security invariants
 
-- **Kind / status:** task · ready · size S
+- **Kind / status:** task · done · size S
 - **Source:** docs/ROADMAP.md#p-docs-hygiene
 - **Writes:** AGENTS.md, CLAUDE.md
 - **Done when:** AGENTS.md and CLAUDE.md exist at repo root; CLAUDE.md is `@AGENTS.md`; AGENTS.md maps every src/grok_pr_gate module, lists the verify commands, and states the reviewer path-jail, exit-code, and worker fence invariants; every named path exists; no K1 violations.

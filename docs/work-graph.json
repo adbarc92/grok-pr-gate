@@ -22,14 +22,18 @@
       "title": "Add concise AGENTS.md and CLAUDE.md (@AGENTS.md) documenting architecture, verification commands, and security invariants",
       "kind": "task",
       "source": "docs/ROADMAP.md#p-docs-hygiene",
-      "status": "todo",
+      "status": "done",
       "exec_class": "autonomous",
       "deps": [],
-      "writes": ["AGENTS.md", "CLAUDE.md"],
+      "writes": [
+        "AGENTS.md",
+        "CLAUDE.md"
+      ],
       "done_when": "AGENTS.md and CLAUDE.md exist at repo root; CLAUDE.md is `@AGENTS.md`; AGENTS.md maps every src/grok_pr_gate module, lists the verify commands, and states the reviewer path-jail, exit-code, and worker fence invariants; every named path exists; no K1 violations.",
       "verify": "uv run ruff check . && uv run pytest -v",
       "undo": "cheap",
-      "size": "S"
+      "size": "S",
+      "note": "Merged in PR #7 (2/2 CI green)."
     },
     {
       "id": "P-worker-research",
@@ -56,9 +60,14 @@
       "source": "docs/ROADMAP.md#p-live-api-smoke",
       "status": "todo",
       "exec_class": "computer-only",
-      "requires_gate": ["external-send"],
+      "requires_gate": [
+        "external-send"
+      ],
       "deps": [],
-      "writes": ["examples/planted-fail-open-api.json", "README.md"],
+      "writes": [
+        "examples/planted-fail-open-api.json",
+        "README.md"
+      ],
       "open": [
         "Owner approves sending public fixture diff and fixtures/sample-repo slices to api.x.ai and supplies XAI_API_KEY (never committed).",
         "Spend: --max-input-tokens defaults to 150000, so input is capped near $0.30 at the README's listed rate.",
@@ -91,7 +100,9 @@
           "why": "A recorded live API run strengthens the release, but the release does not require it."
         }
       ],
-      "writes": ["outside:v0.2.0-release-gate"],
+      "writes": [
+        "outside:v0.2.0-release-gate"
+      ],
       "open": [
         "Release at 01daf9c, or after P-worker-research lands? A new worker mode under the same 0.2.0 label arguably warrants 0.3.0.",
         "Include PyPI? PyPI versions cannot be re-uploaded, and grok-pr-gate name availability is unverified.",
@@ -118,7 +129,9 @@
       "source": "docs/ROADMAP.md#p-v02-release",
       "status": "todo",
       "exec_class": "computer-only",
-      "requires_gate": ["prod-deploy"],
+      "requires_gate": [
+        "prod-deploy"
+      ],
       "deps": [
         {
           "on": "G-v02-release",
@@ -126,7 +139,10 @@
           "why": "Publishing a public release or PyPI upload is irreversible; it runs only if the owner rules A."
         }
       ],
-      "writes": ["outside:github-release-v0.2.0", "outside:pypi-grok-pr-gate"],
+      "writes": [
+        "outside:github-release-v0.2.0",
+        "outside:pypi-grok-pr-gate"
+      ],
       "done_when": "Tag v0.2.0 is on the remote at the gate-named commit and the GitHub Release is published with notes for PR #2 and PR #3; if PyPI was approved, grok-pr-gate==0.2.0 installs from PyPI.",
       "verify": "git tag -l v0.2.0 && uv run pytest -v",
       "undo": "hard",
