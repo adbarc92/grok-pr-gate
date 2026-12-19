@@ -1,62 +1,71 @@
 # Status
 
-Snapshot of `grok-pr-gate` at `01daf9c` (PR #3), 2026-12-15. Package version `0.2.0` (`pyproject.toml`, `src/grok_pr_gate/__init__.py`). Plan: [`ROADMAP.md`](ROADMAP.md). Machine-readable graph: [`work-graph.json`](work-graph.json).
+Snapshot of `grok-pr-gate` at `6c4660e` (PR #11), 2026-12-19, plus the pending `action.yml` PR. Package version `0.2.0` (`pyproject.toml`, `src/grok_pr_gate/__init__.py`). Plan: [`ROADMAP.md`](ROADMAP.md). Machine-readable graph: [`work-graph.json`](work-graph.json).
 
 ## Shipped
 
-| Area | State | Where (`src/grok_pr_gate/`) |
+| Area | State | Where (modules in `src/grok_pr_gate/`) |
 | --- | --- | --- |
 | PR review gate | `review` and `demo`; exit `0` PASS, `1` FAIL or NEEDS_HUMAN, `2` error | `cli.py`, `intake.py`, `schema.py`, `render.py` |
 | API backend | Responses API tool loop, four read-only path-jailed tools, strict `json_schema` verdict, input-token ceiling (default 150k) | `backend_api.py`, `tools.py`, `pricing.py` |
 | CLI backend | `grok --permission-mode plan --output-format json --json-schema` | `backend_cli.py` |
 | Fenced worker (PR #2) | `grok-worker run` / `grok-pr-gate work`; modes `restricted`, `sandbox-shell`, `audit`; hash-snapshot grading; exits `0/1/2/3/75/124` | `worker.py`, `worker_cli.py`, `fence.py` |
 | Worker hardening (PR #3) | Windows Job Object process-tree kill, secret env stripping, symlink/junction fence | `worker.py`, `fence.py` |
-| Recorded demos | `planted-fail-open` (FAIL, both planted defects), `clean-refactor` (PASS); both `--backend cli` | `examples/`, `fixtures/`, `docs/demo.png` |
+| Work graph (PR #4, #6) | `work-graph.json` and generated `work-graph.md`; PR #6 synced it | `docs/` |
+| Research mode (PR #5) | `--mode research`: plan mode with web search/fetch, no shell/edit/subagents, any mutation exits `2`; `--json-schema PATH` validated before launch (bad schema exits `75`) | `worker.py`, `worker_cli.py` |
+| Agent guide (PR #7, #8, #10) | `AGENTS.md`, with `CLAUDE.md` as `@AGENTS.md`. PR #10 moved version, no-shell, K1, exit-code, and flag rules into `tests/test_ablation_gates.py` | repo root |
+| Docs sync (PR #9) | README documents `research` mode; ROADMAP live-demo wording fixed | `README.md`, `docs/ROADMAP.md` |
+| Codex Wave 4 (PR #11) | 10 diff-parsing and envelope-verdict bugs fixed; regressions in `tests/test_codex_edge_cases.py` | see PR #11 |
+| GitHub Action (pending PR) | Composite action: SHA-pinned `setup-uv`, inputs via `env:` only, outputs `verdict`, `exit-code`, `report-path`; propagates `0/1/2` fail-closed. Contract: `tests/test_action_yml.py` | `action.yml` |
+| Recorded demos | `planted-fail-open` (FAIL, both planted defects), `clean-refactor` (PASS); both `--backend cli` | `examples/`, `fixtures/` |
 | CI | `uv run ruff check .` and `uv run pytest -v` on `ubuntu-latest` and `windows-latest` | `.github/workflows/ci.yml` |
 
 ## Tests
 
-9 files under `tests/`, 87 test functions, 92 collected cases (two parametrized tests add 5). These numbers come from reading the source. This snapshot did not re-run the suite.
+13 files under `tests/` with 144 `def test_` definitions; verified on this PR: `uv run --offline ruff check .` clean and `uv run --offline python -m pytest -q` passed `237` collected cases (`72.90s`).
 
 | File | Functions |
 | --- | --- |
+| `test_ablation_gates.py` | 9 |
+| `test_action_yml.py` | 4 |
 | `test_cli_backend.py` | 6 |
+| `test_codex_edge_cases.py` | 30 |
 | `test_examples_schema.py` | 7 |
-| `test_fence.py` | 10 (+2 parametrized cases) |
+| `test_fence.py` | 10 |
 | `test_pricing_budget.py` | 8 |
 | `test_responses_loop.py` | 8 |
 | `test_tools_security.py` | 11 |
 | `test_verdict_and_exit_codes.py` | 17 |
-| `test_worker.py` | 17 (+3 parametrized cases) |
+| `test_worker.py` | 17 |
 | `test_worker_cli.py` | 3 |
+| `test_worker_research.py` | 14 |
 
-Every test runs offline, with no Grok API call and no `grok` binary. Symlink tests skip when the host cannot create symlinks (common on Windows without Developer Mode). Two tests skip when `git` is missing. `test_recorded_examples_match_the_verdict_schema` validates every `examples/*.json`.
+All tests run offline: no Grok API call, no `grok` binary. Symlink tests skip when the host cannot create symlinks. Tests that need `git` skip without it.
 
 ## Constraints
 
-- **K1:** this is a public MIT repo. It must contain no private repo references, personal data, or local paths outside the repo.
+- **K1:** this is a public MIT repo. No private repo references, personal data, or local paths outside the repo. `test_ablation_gates.py` and `test_action_yml.py` enforce part of this.
 - **K2:** `uv run ruff check . && uv run pytest -v` stays green on Ubuntu and Windows.
 
 ## Known gaps
 
 | Gap | Evidence | Node |
 | --- | --- | --- |
-| No coding-agent guide | No `AGENTS.md` or `CLAUDE.md` at the repo root | `P-docs-hygiene` |
-| The worker has no read-only mode that can search the web or X, and no structured output | `WORKER_MODES` is `restricted`, `sandbox-shell`, `audit`. `audit` disallows `web_search` and `web_fetch`. `worker_cli.py` has no `--json-schema` | `P-worker-research` |
 | `--backend api` has never run live | README "What was actually run" says no live API call is recorded | `P-live-api-smoke` |
-| No public release | Version is `0.2.0` in code, but install is a git clone only. Tag state was not checked from this worktree | `G-v02-release` -> `P-v02-release` |
+| No public release, no Marketplace listing | Code says `0.2.0`, but install is clone-only. `research` mode and `action.yml` landed after `0.2.0` was set, so `v0.3.0` is an option. Tag state not checked here | `G-v02-release` -> `P-v02-release` |
+| `action.yml` has not run on a live runner | Only the offline contract test covers it | none |
+
+`P-docs-hygiene`, `P-worker-research`, and `P-action-yml` are done.
 
 ## Next
 
 | Node | Kind | Exec class | Ready now? |
 | --- | --- | --- | --- |
-| `P-docs-hygiene` | task | autonomous | yes |
-| `P-worker-research` | task | autonomous | yes |
 | `P-live-api-smoke` | decision | computer-only (`external-send`) | needs owner's `XAI_API_KEY` and approval |
-| `G-v02-release` | gate | remote-decision | owner ruling (default B: stay git-install-only) |
+| `G-v02-release` | gate | remote-decision | owner ruling (default B: stay git-install-only), incl. `v0.2.0` vs `v0.3.0` |
 | `P-v02-release` | task | computer-only (`prod-deploy`) | blocked on `G-v02-release` = A |
 
-The two autonomous tasks write disjoint paths and can run in parallel.
+No autonomous task is ready. Everything left is an owner (Tier 2) item.
 
 ## Out of scope (from README)
 
