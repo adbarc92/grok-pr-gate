@@ -1,8 +1,8 @@
 {
   "repo": "grok-pr-gate",
   "roadmap": "docs/ROADMAP.md",
-  "built_from": "01daf9c",
-  "updated": "2026-12-16",
+  "built_from": "6c4660e",
+  "updated": "2026-12-19",
   "constraints": [
     {
       "id": "K1",
@@ -52,6 +52,25 @@
       "verify": "uv run ruff check . && uv run pytest -v && fresh-context review",
       "undo": "wide",
       "size": "M"
+    },
+    {
+      "id": "P-action-yml",
+      "title": "Add a composite GitHub Marketplace action.yml that runs `grok-pr-gate review` and propagates exit 0/1/2 fail-closed",
+      "kind": "task",
+      "source": "tests/test_action_yml.py",
+      "status": "done",
+      "exec_class": "autonomous",
+      "deps": [],
+      "writes": [
+        "action.yml",
+        "tests/test_action_yml.py",
+        "README.md"
+      ],
+      "done_when": "action.yml at repo root has name, description <= 125 chars, and branding; declares the nine inputs and the verdict, exit-code, and report-path outputs; is composite with setup-uv pinned to a 40-hex SHA, `shell: bash` on every run step, inputs passed only via env, `set -euo pipefail`, and `exit \"$EXIT_CODE\"`; README documents usage with least-privilege permissions; no K1 violations.",
+      "verify": "uv run ruff check . && uv run pytest -v tests/test_action_yml.py && uv run pytest -v",
+      "undo": "cheap",
+      "size": "S",
+      "note": "No docs/ROADMAP.md section; the frozen contract test is the source. Not yet run on a live runner; the Marketplace listing waits on G-v02-release."
     },
     {
       "id": "P-live-api-smoke",
@@ -104,7 +123,8 @@
         "outside:v0.2.0-release-gate"
       ],
       "open": [
-        "Release at 01daf9c, or after P-worker-research lands? A new worker mode under the same 0.2.0 label arguably warrants 0.3.0.",
+        "Version label: research worker mode (PR #5) and action.yml landed after 0.2.0 was set, so cutting v0.3.0 instead of v0.2.0 is an option.",
+        "List the action on the GitHub Marketplace with the release? README examples reference adbarc92/grok-pr-gate@v0.2.0.",
         "Include PyPI? PyPI versions cannot be re-uploaded, and grok-pr-gate name availability is unverified.",
         "Wait for a recorded live API run (soft dep P-live-api-smoke)?",
         "Tag v0.2.0 existence was not checked from this worktree; confirm before ruling."
@@ -141,9 +161,10 @@
       ],
       "writes": [
         "outside:github-release-v0.2.0",
+        "outside:github-marketplace-listing",
         "outside:pypi-grok-pr-gate"
       ],
-      "done_when": "Tag v0.2.0 is on the remote at the gate-named commit and the GitHub Release is published with notes for PR #2 and PR #3; if PyPI was approved, grok-pr-gate==0.2.0 installs from PyPI.",
+      "done_when": "The gate-named tag (v0.2.0, or v0.3.0 if ruled) is on the remote at the gate-named commit and the GitHub Release is published with notes for PR #2 onward, including research mode and action.yml; if approved, the action is listed on the Marketplace; if PyPI was approved, the package installs from PyPI at that version.",
       "verify": "git tag -l v0.2.0 && uv run pytest -v",
       "undo": "hard",
       "size": "S"

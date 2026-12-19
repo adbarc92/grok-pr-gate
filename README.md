@@ -97,6 +97,57 @@ uv run grok-pr-gate review --base main --format markdown
 
 `--format rich` is the default terminal panel. `json` is the verdict object on stdout. `markdown` is a pull-request comment body. `--out path` also writes the same rendering to a file. `--pr` needs `gh` authenticated for that repository.
 
+## GitHub Action (Marketplace)
+
+[`action.yml`](action.yml) is a composite action. It installs uv with a SHA-pinned `astral-sh/setup-uv`, runs `grok-pr-gate review` from the action's own locked environment, and exits with the review's code. The job passes on `0` and fails on `1` or `2`.
+
+```yaml
+name: grok-pr-gate
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: gate
+        uses: adbarc92/grok-pr-gate@v0.2.0
+        with:
+          pr: ${{ github.event.pull_request.number }}
+          xai-api-key: ${{ secrets.XAI_API_KEY }}
+```
+
+The `v0.2.0` tag and the Marketplace listing will follow the owner's release approval (`G-v02-release` in [`docs/ROADMAP.md`](docs/ROADMAP.md)). Until then, pin a full commit SHA from `main`. Pin third-party actions such as `actions/checkout` to full SHAs as well.
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `pr` | `''` | PR number, read with `gh pr diff`. Uses `github.token` unless `GH_TOKEN` or `GITHUB_TOKEN` is already set |
+| `base` | `''` | Git ref to diff the checkout against, such as `origin/main`. Fetch enough history. Set exactly one of `pr` or `base`; neither (or both) exits `2` |
+| `backend` | `auto` | `auto`, `api`, or `cli`. Hosted runners have no `grok` binary, so pass `xai-api-key` |
+| `model` | `''` | Empty uses `GROK_MODEL` or `grok-4.7` |
+| `max-input-tokens` | `150000` | Input-token ceiling for the API tool loop |
+| `format` | `markdown` | `markdown`, `json`, or `rich` |
+| `spec` | `''` | Optional spec, ADR, or standards file, relative to the repo root |
+| `out` | `grok-pr-gate-verdict.md` | Report path. An existing file there is removed before the run |
+| `xai-api-key` | `''` | Exported as `XAI_API_KEY`. Never printed |
+
+Outputs: `verdict` (`PASS`, `FAIL`, `NEEDS_HUMAN`, or `UNKNOWN` when the format is `rich`, the run errored, or no report was written), `exit-code` (`0`, `1`, or `2`), and `report-path` (empty when no report was written).
+
+The action fails closed:
+
+- Inputs reach the shell only through `env:`, never by template expansion inside `run:`.
+- Any exit code other than `0`, `1`, or `2` is reported as `2`. An exit `0` without a `PASS` report in `json` or `markdown` format is also reported as `2`.
+- On `pull_request`, PRs from forks get no secrets. With no key, `auto` falls back to `cli`, which is not installed on hosted runners, so the gate exits `2` instead of passing. Prefer `pull_request` over `pull_request_target`, which runs with secrets against untrusted PR content.
+
+`tests/test_action_yml.py` checks the action's contract offline. This tree does not claim a recorded run of the action on a live runner.
+
 ## How it works
 
 ```mermaid

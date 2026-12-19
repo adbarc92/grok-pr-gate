@@ -1,0 +1,275 @@
+name: 'grok-pr-gate'
+description: 'Fail-closed cross-family Grok PR review gate: exits 0 PASS, 1 FAIL/NEEDS_HUMAN, 2 error. Read-only, path-jailed tools.'
+
+branding:
+  icon: 'shield'
+  color: 'orange'
+
+inputs:
+  pr:
+    description: 'Pull request number to review with `gh pr diff`. Set exactly one of pr or base.'
+    required: false
+    default: ''
+  base:
+    description: 'Git ref to diff the checkout against, for example origin/main (fetch enough history). Set exactly one of pr or base.'
+    required: false
+    default: ''
+  backend:
+    description: 'auto, api, or cli. auto uses api when an xAI key is set, otherwise cli. Hosted runners have no grok binary, so pass xai-api-key.'
+    required: false
+    default: 'auto'
+  model:
+    description: 'Model id. Empty uses GROK_MODEL or grok-4.7.'
+    required: false
+    default: ''
+  max-input-tokens:
+    description: 'Cumulative input-token ceiling for the API tool loop.'
+    required: false
+    default: '150000'
+  format:
+    description: 'Report format written to out: markdown, json, or rich.'
+    required: false
+    default: 'markdown'
+  spec:
+    description: 'Optional spec, ADR, or standards file, relative to the repository root.'
+    required: false
+    default: ''
+  out:
+    description: 'Report path, relative to the workspace. An existing file at this path is removed before the run.'
+    required: false
+    default: 'grok-pr-gate-verdict.md'
+  xai-api-key:
+    description: 'xAI API key for the api backend. Pass a secret. It is exported as XAI_API_KEY and never printed.'
+    required: false
+    default: ''
+
+outputs:
+  verdict:
+    description: 'PASS, FAIL, or NEEDS_HUMAN read from the json or markdown report; UNKNOWN otherwise.'
+    value: ${{ steps.review.outputs.verdict }}
+  exit-code:
+    description: 'Gate exit code: 0 PASS, 1 FAIL or NEEDS_HUMAN, 2 error.'
+    value: ${{ steps.review.outputs.exit-code }}
+  report-path:
+    description: 'Report written by this run, or empty when none was written.'
+    value: ${{ steps.review.outputs.report-path }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Set up uv
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+    - name: Run grok-pr-gate review
+      id: review
+      shell: bash
+      # Inputs reach the script only through env, never through template expansion in run.
+      env:
+        INPUT_PR: ${{ inputs.pr }}
+        INPUT_BASE: ${{ inputs.base }}
+        INPUT_BACKEND: ${{ inputs.backend }}
+        INPUT_MODEL: ${{ inputs.model }}
+        INPUT_MAX_INPUT_TOKENS: ${{ inputs.max-input-tokens }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_SPEC: ${{ inputs.spec }}
+        INPUT_OUT: ${{ inputs.out }}
+        INPUT_XAI_API_KEY: ${{ inputs.xai-api-key }}
+        REPO_ROOT: ${{ github.workspace }}
+        ACTION_PATH: ${{ github.action_path }}
+        ACTION_GITHUB_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+
+        write_outputs() {
+          {
+            printf 'exit-code=%s\n' "$1"
+            printf 'verdict=%s\n' "$2"
+            printf 'report-path=%s\n' "$3"
+          } >> "$GITHUB_OUTPUT"
+        }
+
+        # Messages are fixed strings so no input can inject a workflow command.
+        fail() {
+          echo "::error title=grok-pr-gate::$1"
+          write_outputs 2 UNKNOWN ""
+          exit 2
+        }
+
+        case "$INPUT_BACKEND" in
+          auto | api | cli) ;;
+          *) fail "backend must be auto, api, or cli" ;;
+        esac
+        case "$INPUT_FORMAT" in
+          markdown | json | rich) ;;
+          *) fail "format must be markdown, json, or rich" ;;
+        esac
+        if [[ ! "$INPUT_MAX_INPUT_TOKENS" =~ ^[0-9]+$ ]]; then
+          fail "max-input-tokens must be a non-negative integer"
+        fi
+        if [[ -n "$INPUT_PR" && ! "$INPUT_PR" =~ ^[1-9][0-9]*$ ]]; then
+          fail "pr must be a positive integer"
+        fi
+        if [[ -n "$INPUT_PR" && -n "$INPUT_BASE" ]]; then
+          fail "set exactly one of pr or base, not both"
+        fi
+        if [[ -z "$INPUT_PR" && -z "$INPUT_BASE" ]]; then
+          fail "set exactly one of pr or base; an empty CI diff must not pass the gate"
+        fi
+        if [[ -z "$INPUT_OUT" ]]; then
+          fail "out must not be empty"
+        fi
+        for value in "$INPUT_BASE" "$INPUT_MODEL" "$INPUT_SPEC" "$INPUT_OUT"; do
+          case "$value" in
+            -* | *$'\n'* | *$'\r'*) fail "base, model, spec, and out must not start with a dash or contain line breaks" ;;
+          esac
+        done
+
+        if [[ -n "$INPUT_XAI_API_KEY" ]]; then
+          export XAI_API_KEY="$INPUT_XAI_API_KEY"
+        fi
+        unset INPUT_XAI_API_KEY
+
+        # gh pr diff needs a token. Keep a caller-provided GH_TOKEN or GITHUB_TOKEN.
+        if [[ -n "$INPUT_PR" && -z "${GH_TOKEN:-}" ]]; then
+          export GH_TOKEN="${GITHUB_TOKEN:-$ACTION_GITHUB_TOKEN}"
+        fi
+        unset ACTION_GITHUB_TOKEN
+
+        cd -- "$REPO_ROOT"
+
+        # Sync the action's own locked environment once, then resolve its isolated interpreter
+        # by absolute path so untrusted checkout executables/modules can never shadow it.
+        uv sync --project "$ACTION_PATH" --locked --no-dev
+        if [[ -x "$ACTION_PATH/.venv/bin/python" ]]; then
+          VENV_PY="$ACTION_PATH/.venv/bin/python"
+        elif [[ -x "$ACTION_PATH/.venv/Scripts/python.exe" ]]; then
+          VENV_PY="$ACTION_PATH/.venv/Scripts/python.exe"
+        else
+          fail "could not locate isolated Python interpreter in action environment"
+        fi
+
+        validate_rel_workspace_path() {
+          "$VENV_PY" -I - "$REPO_ROOT" "$1" <<'PY'
+        import os
+        import sys
+        from pathlib import Path, PurePosixPath, PureWindowsPath
+
+        root = os.path.realpath(sys.argv[1])
+        raw = sys.argv[2]
+        if not raw or "\x00" in raw or "\\" in raw:
+            raise SystemExit(1)
+        if PurePosixPath(raw).is_absolute() or PureWindowsPath(raw).is_absolute():
+            raise SystemExit(1)
+        parts = PurePosixPath(raw).parts
+        if not parts or any(p in ("", ".", "..") for p in parts):
+            raise SystemExit(1)
+        cur = Path(root)
+        for part in parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise SystemExit(1)
+        resolved = os.path.realpath(cur)
+        if os.path.commonpath([root, resolved]) != root or resolved == root:
+            raise SystemExit(1)
+        PY
+        }
+
+        validate_rel_workspace_path "$INPUT_OUT" || fail "out must be a relative non-symlink file path inside the workspace"
+        if [[ -n "$INPUT_SPEC" ]]; then
+          validate_rel_workspace_path "$INPUT_SPEC" || fail "spec must be a relative non-symlink file path inside the workspace"
+        fi
+
+        # A report committed in the checkout must never stand in for this run's verdict.
+        if [[ -d "$INPUT_OUT" ]]; then
+          fail "out must be a file path, not a directory"
+        fi
+        rm -f -- "$INPUT_OUT" || fail "cannot remove the existing file at out"
+
+        args=(
+          --repo-root "$REPO_ROOT"
+          --backend "$INPUT_BACKEND"
+          --max-input-tokens "$INPUT_MAX_INPUT_TOKENS"
+          --format "$INPUT_FORMAT"
+          --out "$INPUT_OUT"
+        )
+        if [[ -n "$INPUT_PR" ]]; then args+=(--pr "$INPUT_PR"); fi
+        if [[ -n "$INPUT_BASE" ]]; then args+=(--base "$INPUT_BASE"); fi
+        if [[ -n "$INPUT_MODEL" ]]; then args+=(--model "$INPUT_MODEL"); fi
+        if [[ -n "$INPUT_SPEC" ]]; then args+=(--spec "$INPUT_SPEC"); fi
+
+        set +e
+        # Disable dotenv loading from the untrusted checkout before importing grok_pr_gate.cli
+        # so a PR .env cannot override XAI_BASE_URL or inject variables.
+        PYTHON_DOTENV_DISABLED=1 "$VENV_PY" -I -c 'import dotenv, sys; dotenv.load_dotenv = lambda *a, **k: False; from grok_pr_gate.cli import main; main(sys.argv[1:])' review "${args[@]}"
+        EXIT_CODE=$?
+        set -e
+
+        case "$EXIT_CODE" in
+          0 | 1 | 2) ;;
+          *)
+            echo "::error title=grok-pr-gate::review exited $EXIT_CODE; reporting 2 (error)"
+            EXIT_CODE=2
+            ;;
+        esac
+
+        if ! validate_rel_workspace_path "$INPUT_OUT"; then
+          fail "out escaped workspace or became a symlink after review"
+        fi
+
+        REPORT_PATH=""
+        if [[ -f "$INPUT_OUT" && ! -L "$INPUT_OUT" ]]; then
+          REPORT_PATH="$INPUT_OUT"
+        fi
+
+        # python -I keeps modules planted in the checkout off sys.path.
+        VERDICT="UNKNOWN"
+        if [[ "$EXIT_CODE" != "2" && -n "$REPORT_PATH" ]]; then
+          VERDICT="$("$VENV_PY" -I - "$INPUT_FORMAT" "$REPORT_PATH" <<'PY' || true
+        import json
+        import re
+        import sys
+
+        fmt, path = sys.argv[1], sys.argv[2]
+        verdict = "UNKNOWN"
+        try:
+            with open(path, encoding="utf-8-sig") as handle:
+                text = handle.read()
+            if fmt == "json":
+                data = json.loads(text)
+                if isinstance(data, dict):
+                    verdict = str(data.get("verdict", ""))
+            elif fmt == "markdown":
+                first = text.splitlines()[0] if text else ""
+                match = re.fullmatch(r"# grok-pr-gate verdict: ([A-Z_]+)\s*", first)
+                if match:
+                    verdict = match.group(1)
+        except (OSError, ValueError):
+            verdict = "UNKNOWN"
+        if verdict not in {"PASS", "FAIL", "NEEDS_HUMAN"}:
+            verdict = "UNKNOWN"
+        sys.stdout.write(verdict)
+        PY
+          )"
+        fi
+        VERDICT="${VERDICT//$'\r'/}"
+        case "$VERDICT" in
+          PASS | FAIL | NEEDS_HUMAN) ;;
+          *) VERDICT="UNKNOWN" ;;
+        esac
+
+        # For json and markdown formats, exit code and report verdict must strictly agree.
+        if [[ "$INPUT_FORMAT" != "rich" ]]; then
+          if [[ "$EXIT_CODE" == "0" && "$VERDICT" != "PASS" ]]; then
+            echo "::error title=grok-pr-gate::exit 0 without a PASS report; failing closed with 2"
+            EXIT_CODE=2
+            VERDICT="UNKNOWN"
+          elif [[ "$EXIT_CODE" == "1" && "$VERDICT" != "FAIL" && "$VERDICT" != "NEEDS_HUMAN" ]]; then
+            echo "::error title=grok-pr-gate::exit 1 without a FAIL or NEEDS_HUMAN report; failing closed with 2"
+            EXIT_CODE=2
+            VERDICT="UNKNOWN"
+          fi
+        fi
+
+        write_outputs "$EXIT_CODE" "$VERDICT" "$REPORT_PATH"
+        echo "grok-pr-gate: verdict=$VERDICT exit-code=$EXIT_CODE"
+        exit "$EXIT_CODE"
