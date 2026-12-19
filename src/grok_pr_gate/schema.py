@@ -28,7 +28,8 @@ def risk_rank(tier: str) -> int:
 
 
 class _StrictModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    # strict: no bool<->int coercion, matching the JSON schema sent to Grok.
+    model_config = ConfigDict(extra="forbid", strict=True)
 
 
 class BlockingFinding(_StrictModel):

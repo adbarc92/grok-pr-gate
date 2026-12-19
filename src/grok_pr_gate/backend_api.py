@@ -121,6 +121,7 @@ def review_with_api(
             kwargs["tool_choice"] = "auto"
         response = _create(client, key, **kwargs)
         _charge(guard, response, totals, key)
+        _require_success(response, key)
         calls = _function_calls(response)
         if calls and is_final:
             raise BackendError("max turns exhausted without a verdict")
@@ -357,6 +358,13 @@ def _require_id(response: Any) -> str:
     if not isinstance(identifier, str) or identifier == "":
         raise BackendError("model response is missing an id")
     return identifier
+
+
+def _require_success(response: Any, key: str) -> None:
+    # A failed or incomplete turn must never yield a verdict, even if it carries text.
+    status = _field(response, "status")
+    if isinstance(status, str) and status != "completed":
+        raise BackendError(_redact(f"model response status: {status}", key))
 
 
 def _function_calls(response: Any) -> list[Any]:

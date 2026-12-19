@@ -221,15 +221,20 @@ def _load_envelope(stdout: str) -> dict[str, Any]:
 def _extract_json_object(text: str) -> dict[str, Any]:
     decoder = json.JSONDecoder()
     found: dict[str, Any] | None = None
-    for index, char in enumerate(text):
-        if char != "{":
+    index = 0
+    while index < len(text):
+        if text[index] != "{":
+            index += 1
             continue
         try:
-            parsed, _end = decoder.raw_decode(text[index:])
+            parsed, end = decoder.raw_decode(text, index)
         except json.JSONDecodeError:
+            index += 1
             continue
         if isinstance(parsed, dict) and _looks_like_envelope(parsed):
             found = parsed
+        # Resume after the decoded value so nested objects cannot stand in for it.
+        index = end
     if found is None:
         raise BackendError("grok returned invalid JSON")
     return found

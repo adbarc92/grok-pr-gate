@@ -55,6 +55,7 @@ _SECURITY_MARKERS = (
     ".env",
 )
 _TOKEN_SPLIT = re.compile(r"[^a-z0-9]+")
+_HUNK_HEADER = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
 
 
 class DiffLoadError(RuntimeError):
@@ -226,8 +227,18 @@ def _path_parts(path: str) -> list[str]:
     return [part for part in normalized.split("/") if part not in ("", ".")]
 
 
+def _split_lf(text: str, *, keepends: bool = False) -> list[str]:
+    # str.splitlines also breaks on U+2028, form feeds, and similar; diffs are LF-delimited.
+    parts = text.split("\n")
+    tail = parts.pop()
+    lines = [part + "\n" for part in parts] if keepends else parts
+    if tail:
+        lines.append(tail)
+    return lines
+
+
 def _split_chunks(text: str) -> list[str]:
-    lines = text.splitlines(keepends=True)
+    lines = _split_lf(text, keepends=True)
     if any(line.startswith("diff --git ") for line in lines):
         chunks: list[list[str]] = []
         current: list[str] = []
@@ -241,12 +252,49 @@ def _split_chunks(text: str) -> list[str]:
             chunks.append(current)
         return ["".join(chunk) for chunk in chunks if "".join(chunk).startswith("diff --git ")]
     if any(line.startswith("--- ") for line in lines):
-        return [text if text.endswith("\n") or text == "" else text]
+        return _split_plain_chunks(lines)
     return []
 
 
+def _split_plain_chunks(lines: list[str]) -> list[str]:
+    """Split a diff without ``diff --git`` lines at each ``---`` file header.
+
+    Hunk line counts are honored, so a removed ``-- x`` line (``--- x``) inside a
+    hunk is not mistaken for the next file's header.
+    """
+    chunks: list[list[str]] = []
+    current: list[str] = []
+    header_seen = False
+    old_left = new_left = 0
+    for line in lines:
+        if old_left > 0 or new_left > 0:
+            current.append(line)
+            if line.startswith("-"):
+                old_left -= 1
+            elif line.startswith("+"):
+                new_left -= 1
+            elif not line.startswith("\\"):
+                old_left -= 1
+                new_left -= 1
+            continue
+        if line.startswith("@@"):
+            match = _HUNK_HEADER.match(line)
+            if match:
+                old_left = int(match.group(1)) if match.group(1) is not None else 1
+                new_left = int(match.group(2)) if match.group(2) is not None else 1
+        elif line.startswith("--- "):
+            if header_seen and current:
+                chunks.append(current)
+                current = []
+            header_seen = True
+        current.append(line)
+    if current:
+        chunks.append(current)
+    return ["".join(chunk) for chunk in chunks]
+
+
 def _parse_chunk(chunk: str) -> ChangedFile:
-    lines = chunk.splitlines()
+    lines = _split_lf(chunk)
     old_path: str | None = None
     new_path: str | None = None
     renamed_to: str | None = None
@@ -254,9 +302,11 @@ def _parse_chunk(chunk: str) -> ChangedFile:
     added = False
     deleted = False
     renamed = False
+    header_lines = lines
     if lines and lines[0].startswith("diff --git "):
         old_path, new_path = _parse_git_header_paths(lines[0])
-    for line in lines[1:]:
+        header_lines = lines[1:]
+    for line in header_lines:
         if line.startswith("@@"):
             break
         if line.startswith("new file mode "):
@@ -267,7 +317,7 @@ def _parse_chunk(chunk: str) -> ChangedFile:
             renamed = True
         elif line.startswith("rename to "):
             renamed = True
-            renamed_to = line[len("rename to ") :]
+            renamed_to = _parse_metadata_path(line[len("rename to ") :])
         elif line.startswith("copy to "):
             copied_to = line[len("copy to ") :]
         elif line.startswith("--- "):
@@ -360,6 +410,17 @@ def _split_two_tokens(rest: str) -> tuple[str, str]:
         else:
             right = rest[right_start:]
         return left, right
+    if not rest.startswith("a/"):
+        raise DiffParseError("malformed diff header")
+    # Git quotes each path independently; an unquoted source contains no '"'.
+    quote = rest.find(' "')
+    if quote != -1:
+        try:
+            right, end = _read_quoted(rest, quote + 1)
+        except DiffParseError:
+            right, end = "", -1
+        if end == len(rest):
+            return rest[:quote], right
     marker = " b/"
     index = rest.find(marker)
     if index == -1 or not rest.startswith("a/"):
@@ -389,6 +450,14 @@ def _parse_minus_plus_path(line: str) -> str:
     return _strip_ab_prefix(rest)
 
 
+def _parse_metadata_path(value: str) -> str:
+    # ``rename to`` paths carry no a/ or b/ prefix but use the same Git quoting.
+    if value.startswith('"'):
+        quoted, _index = _read_quoted(value, 0)
+        return _decode_git_quoted(quoted)
+    return value
+
+
 def _strip_ab_prefix(token: str) -> str:
     if len(token) >= 2 and token[0] == '"' and token[-1] == '"':
         token = _decode_git_quoted(token)
@@ -402,24 +471,25 @@ def _strip_ab_prefix(token: str) -> str:
 def _decode_git_quoted(token: str) -> str:
     if len(token) >= 2 and token[0] == '"' and token[-1] == '"':
         token = token[1:-1]
-    out: list[str] = []
+    # Octal escapes are raw bytes (UTF-8 for non-ASCII paths), so decode as bytes.
+    out = bytearray()
     index = 0
     while index < len(token):
         if token[index] == "\\" and index + 1 < len(token):
             nxt = token[index + 1]
             mapping = {"n": "\n", "t": "\t", "\\": "\\", '"': '"'}
             if nxt in mapping:
-                out.append(mapping[nxt])
+                out += mapping[nxt].encode("utf-8")
                 index += 2
                 continue
             octal = token[index + 1 : index + 4]
-            if len(octal) == 3 and octal.isdigit() and all(ch in "01234567" for ch in octal):
-                out.append(chr(int(octal, 8)))
+            if len(octal) == 3 and octal[0] in "0123" and all(ch in "01234567" for ch in octal):
+                out.append(int(octal, 8))
                 index += 4
                 continue
-        out.append(token[index])
+        out += token[index].encode("utf-8", "surrogatepass")
         index += 1
-    return "".join(out)
+    return out.decode("utf-8", "replace")
 
 
 def _revision_arg(name: str, value: str) -> str:
