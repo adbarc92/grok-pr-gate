@@ -2,6 +2,7 @@
 name = "grok-pr-gate"
 version = "0.2.0"
 description = "Fenced headless Grok worker and fail-closed cross-family PR merge gate powered by Grok"
+readme = "README.md"
 requires-python = ">=3.12"
 license = "LicenseRef-MITNC-1.0"
 authors = [{ name = "Alexander D. Barclay" }]
@@ -11,6 +12,11 @@ dependencies = [
     "rich>=13.7",
     "python-dotenv>=1.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/adbarc92/grok-pr-gate"
+Repository = "https://github.com/adbarc92/grok-pr-gate"
+Issues = "https://github.com/adbarc92/grok-pr-gate/issues"
 
 [project.scripts]
 grok-pr-gate = "grok_pr_gate.cli:main"

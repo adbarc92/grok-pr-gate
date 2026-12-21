@@ -4,7 +4,7 @@ This is the plan for `grok-pr-gate` after `01daf9c` (PR #3). Current state is in
 
 ## Constraints
 
-- **K1. Public MIT repo.** Do not add private repo references, personal data, revenue targets, or local filesystem paths outside this repo. This applies to code, docs, examples, and commit messages. Example verdicts must come from the public `fixtures/`.
+- **K1. Public MITNC-1.0 repo.** Do not add private repo references, personal data, revenue targets, or local filesystem paths outside this repo. This applies to code, docs, examples, and commit messages. Example verdicts must come from the public `fixtures/`.
 - **K2. Green on both OSes.** `uv run ruff check . && uv run pytest -v` must pass on `ubuntu-latest` and `windows-latest` (`.github/workflows/ci.yml`). Tests stay offline, with no live API call and no `grok` binary.
 
 ## Graph
