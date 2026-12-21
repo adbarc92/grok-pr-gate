@@ -124,7 +124,7 @@ def test_k1_no_absolute_local_paths_in_public_files() -> None:
             if _ABS_PATH.search(line):
                 hits.append(f"{path.relative_to(ROOT).as_posix()}:{n}")
     assert not hits, (
-        "K1 public MIT repo rule: no absolute local paths (drive paths, /Users/, /home/) "
+        "K1 public MITNC-1.0 repo rule: no absolute local paths (drive paths, /Users/, /home/) "
         "in src/, examples/, or root agent/user docs; use repo-relative paths. Hits: "
         + ", ".join(hits)
     )
