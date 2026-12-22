@@ -19,7 +19,7 @@ This `v0.2.0` packaging update adds the README and project links to the package 
 | Docs sync (PR #9) | README documents `research` mode; ROADMAP live-demo wording fixed | `README.md`, `docs/ROADMAP.md` |
 | Codex Wave 4 (PR #11) | 10 diff-parsing and envelope-verdict bugs fixed; regressions in `tests/test_codex_edge_cases.py` | see PR #11 |
 | GitHub Action (PR #12, `d38cedb`) | The composite action pins `setup-uv` by SHA and reads inputs only through `env:`. It exposes `verdict`, `exit-code` and `report-path` and preserves exit codes `0/1/2`. | `action.yml`, `tests/test_action_yml.py` |
-| License (PR #13) | Adopted MITNC-1.0 (`LicenseRef-MITNC-1.0`). | `LICENSE`, `pyproject.toml` |
+| License (PR #13/#15) | Reverted MITNC-1.0 back to MIT (per ADR 0036). | `LICENSE`, `pyproject.toml` |
 | Recorded demos | `planted-fail-open` (FAIL, both planted defects), `clean-refactor` (PASS); both `--backend cli` | `examples/`, `fixtures/` |
 | CI | `uv run ruff check .` and `uv run pytest -v` on `ubuntu-latest` and `windows-latest` | `.github/workflows/ci.yml` |
 
@@ -47,7 +47,7 @@ All tests run offline: no Grok API call, no `grok` binary. Symlink tests skip wh
 
 ## Constraints
 
-- **K1** applies to this public MITNC-1.0 repo. No private repo references, personal data, revenue targets or absolute local paths. `test_ablation_gates.py` and `test_action_yml.py` enforce part of this.
+- **K1** applies to this public MIT repo. No private repo references, personal data, revenue targets or absolute local paths. `test_ablation_gates.py` and `test_action_yml.py` enforce part of this.
 - **K2:** `uv run ruff check . && uv run pytest -v` stays green on Ubuntu and Windows.
 
 ## Known gaps
