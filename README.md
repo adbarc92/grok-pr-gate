@@ -291,4 +291,4 @@ This is a standalone open-source tool and a demo for reviewers. It is not a host
 
 ## License
 
-MITNC-1.0 (`LicenseRef-MITNC-1.0`). See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
