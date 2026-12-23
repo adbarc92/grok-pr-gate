@@ -1,5 +1,9 @@
 # grok-pr-gate
 
+[![CI](https://img.shields.io/github/actions/workflow/status/adbarc92/grok-pr-gate/ci.yml?branch=main&label=CI)](https://github.com/adbarc92/grok-pr-gate/actions/workflows/ci.yml)
+[![Python](https://img.shields.io/badge/python-3.12%2B-blue)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
 Cross-family adversarial pull-request review and a fail-closed merge gate, powered by Grok.
 
 `grok-pr-gate` reads a diff, asks **grok-4.7** for a strict JSON verdict, and exits `0`, `1`, or `2` so a merge gate can block on the result. The model may only use four read-only, path-jailed tools. It never gets a shell.
