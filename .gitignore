@@ -13,3 +13,4 @@ build/
 *.key
 *.pem
 BRIEF.md
+.atlas/cache/

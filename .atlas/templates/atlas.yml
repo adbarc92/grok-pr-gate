@@ -1,0 +1,55 @@
+name: atlas
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  atlas:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      {{SETUP}}
+      - name: Run gates
+        continue-on-error: false
+        run: |
+          node .atlas/atlas.mjs gates run --where ci --json > outcomes.json
+      - name: Surface diff
+        if: always()
+        continue-on-error: false
+        run: |
+          node .atlas/atlas.mjs surface-diff --base origin/${{ github.base_ref }}
+      - name: Form change
+        if: always()
+        continue-on-error: false
+        run: |
+          node .atlas/atlas.mjs check formchange --base origin/${{ github.base_ref }}
+      - name: Lint
+        if: always()
+        continue-on-error: false
+        run: |
+          node .atlas/atlas.mjs lint
+      - name: Parity
+        if: always()
+        continue-on-error: false
+        run: |
+          node .atlas/atlas.mjs parity --outcomes outcomes.json
+      - name: Build map
+        if: always()
+        run: |
+          node .atlas/atlas.mjs map
+      - name: Upload map
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: atlas-map
+          path: .atlas/cache/MAP.md
+          include-hidden-files: true
+      - name: Fail if a block-mode gate denied
+        if: always()
+        run: |
+          node -e "process.exit(JSON.parse(require('fs').readFileSync('outcomes.json', 'utf8')).deny ? 1 : 0)"

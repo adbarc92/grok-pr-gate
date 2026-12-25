@@ -8,7 +8,7 @@ options.
 import os
 import re
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from grok_pr_gate.schema import RiskTier, risk_rank
@@ -19,6 +19,10 @@ _LOCKFILES = frozenset(
         "package-lock.json",
         "cargo.lock",
         "pnpm-lock.yaml",
+        "yarn.lock",
+        "poetry.lock",
+        "go.sum",
+        "gemfile.lock",
     }
 )
 _CI_BASENAMES = frozenset(
@@ -56,6 +60,12 @@ _SECURITY_MARKERS = (
 )
 _TOKEN_SPLIT = re.compile(r"[^a-z0-9]+")
 _HUNK_HEADER = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+_GIT_ESCAPE_BYTES: dict[str, bytes] = {
+    "n": b"\n",
+    "t": b"\t",
+    "\\": b"\\",
+    '"': b'"',
+}
 
 
 class DiffLoadError(RuntimeError):
@@ -73,6 +83,7 @@ class ChangedFile:
     additions: int
     deletions: int
     hunk_text: str
+    previous_path: str | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -120,14 +131,24 @@ def classify_risk_tier(paths: list[str]) -> RiskTier:
 
 def parse_unified_diff(diff_text: str) -> DiffBundle:
     """Parse a unified diff into changed files and a floor risk tier."""
-    text = diff_text.replace("\r\n", "\n").replace("\r", "\n")
+    if "\r" in diff_text:
+        text = diff_text.replace("\r\n", "\n").replace("\r", "\n")
+    else:
+        text = diff_text
     if text.strip() == "":
         return DiffBundle(files=(), floor_risk_tier="standard")
     chunks = _split_chunks(text)
     if not chunks:
         raise DiffParseError("text is not a unified diff")
-    files = tuple(_parse_chunk(chunk) for chunk in chunks)
-    tier = classify_risk_tier([item.path for item in files])
+    files = tuple(_parse_chunk_lines(chunk) for chunk in chunks)
+    # Classify both current and previous paths so renaming a CI/auth file
+    # to a benign path never downgrades the floor risk tier.
+    all_paths: list[str] = []
+    for item in files:
+        all_paths.append(item.path)
+        if item.previous_path and item.previous_path != item.path:
+            all_paths.append(item.previous_path)
+    tier = classify_risk_tier(all_paths)
     return DiffBundle(files=files, floor_risk_tier=tier)
 
 
@@ -160,6 +181,8 @@ def load_diff_from_git(
         "git",
         "-C",
         str(root),
+        "-c",
+        "core.fsmonitor=false",
         "-c",
         "core.quotepath=false",
         "-c",
@@ -209,7 +232,7 @@ def _is_gate_or_policy(lower_parts: list[str], base: str) -> bool:
         return True
     if base in _LOCKFILES:
         return True
-    if base == "dockerfile":
+    if base == "dockerfile" or base.startswith("dockerfile.") or base.endswith(".dockerfile"):
         return True
     if base in _CI_BASENAMES:
         return True
@@ -237,26 +260,27 @@ def _split_lf(text: str, *, keepends: bool = False) -> list[str]:
     return lines
 
 
-def _split_chunks(text: str) -> list[str]:
+def _split_chunks(text: str) -> list[list[str]]:
     lines = _split_lf(text, keepends=True)
     if any(line.startswith("diff --git ") for line in lines):
         chunks: list[list[str]] = []
         current: list[str] = []
         for line in lines:
-            if line.startswith("diff --git ") and current:
-                chunks.append(current)
+            if line.startswith("diff --git "):
+                if current and current[0].startswith("diff --git "):
+                    chunks.append(current)
                 current = [line]
-            else:
+            elif current:
                 current.append(line)
-        if current:
+        if current and current[0].startswith("diff --git "):
             chunks.append(current)
-        return ["".join(chunk) for chunk in chunks if "".join(chunk).startswith("diff --git ")]
+        return chunks
     if any(line.startswith("--- ") for line in lines):
         return _split_plain_chunks(lines)
     return []
 
 
-def _split_plain_chunks(lines: list[str]) -> list[str]:
+def _split_plain_chunks(lines: list[str]) -> list[list[str]]:
     """Split a diff without ``diff --git`` lines at each ``---`` file header.
 
     Hunk line counts are honored, so a removed ``-- x`` line (``--- x``) inside a
@@ -290,14 +314,16 @@ def _split_plain_chunks(lines: list[str]) -> list[str]:
         current.append(line)
     if current:
         chunks.append(current)
-    return ["".join(chunk) for chunk in chunks]
+    return chunks
 
 
-def _parse_chunk(chunk: str) -> ChangedFile:
-    lines = _split_lf(chunk)
+def _parse_chunk_lines(raw_lines: list[str]) -> ChangedFile:
+    lines = [line[:-1] if line.endswith("\n") else line for line in raw_lines]
     old_path: str | None = None
     new_path: str | None = None
+    renamed_from: str | None = None
     renamed_to: str | None = None
+    copied_from: str | None = None
     copied_to: str | None = None
     added = False
     deleted = False
@@ -315,11 +341,14 @@ def _parse_chunk(chunk: str) -> ChangedFile:
             deleted = True
         elif line.startswith("rename from "):
             renamed = True
+            renamed_from = _parse_metadata_path(line[len("rename from ") :])
         elif line.startswith("rename to "):
             renamed = True
             renamed_to = _parse_metadata_path(line[len("rename to ") :])
+        elif line.startswith("copy from "):
+            copied_from = _parse_metadata_path(line[len("copy from ") :])
         elif line.startswith("copy to "):
-            copied_to = line[len("copy to ") :]
+            copied_to = _parse_metadata_path(line[len("copy to ") :])
         elif line.startswith("--- "):
             old_path = _parse_minus_plus_path(line)
         elif line.startswith("+++ "):
@@ -333,13 +362,18 @@ def _parse_chunk(chunk: str) -> ChangedFile:
         deleted=deleted,
         renamed=renamed,
     )
+    prev_candidate = renamed_from or copied_from or (
+        old_path if old_path not in (None, "/dev/null", path) else None
+    )
     additions, deletions = _count_hunk_lines(lines)
+    chunk_text = "".join(raw_lines)
     return ChangedFile(
         path=path,
         status=status,
         additions=additions,
         deletions=deletions,
-        hunk_text=chunk if chunk.endswith("\n") else chunk + "\n",
+        hunk_text=chunk_text if chunk_text.endswith("\n") else chunk_text + "\n",
+        previous_path=prev_candidate,
     )
 
 
@@ -447,6 +481,11 @@ def _parse_minus_plus_path(line: str) -> str:
     if rest.startswith('"'):
         quoted, _index = _read_quoted(rest, 0)
         rest = _decode_git_quoted(quoted)
+    else:
+        # GNU diff headers append a tab-separated timestamp: `--- a/file\t2026-01-01 ...`
+        tab = rest.find("\t")
+        if tab != -1:
+            rest = rest[:tab].rstrip()
     return _strip_ab_prefix(rest)
 
 
@@ -477,9 +516,9 @@ def _decode_git_quoted(token: str) -> str:
     while index < len(token):
         if token[index] == "\\" and index + 1 < len(token):
             nxt = token[index + 1]
-            mapping = {"n": "\n", "t": "\t", "\\": "\\", '"': '"'}
-            if nxt in mapping:
-                out += mapping[nxt].encode("utf-8")
+            escaped = _GIT_ESCAPE_BYTES.get(nxt)
+            if escaped is not None:
+                out += escaped
                 index += 2
                 continue
             octal = token[index + 1 : index + 4]
