@@ -158,8 +158,9 @@ def build_review_prompt(
     if not diff_bundle.files:
         lines.append("- (no file changes)")
     for changed in diff_bundle.files:
+        safe_path = changed.path.replace("\r", " ").replace("\n", " ")
         lines.append(
-            f"- {changed.path} ({changed.status}, +{changed.additions} -{changed.deletions})"
+            f"- {safe_path} ({changed.status}, +{changed.additions} -{changed.deletions})"
         )
     diff_len = _diff_text_length(diff_bundle)
     inline_diff = channel != "api" or diff_len <= _API_INLINE_DIFF_LIMIT
@@ -236,7 +237,9 @@ def _diff_text(diff_bundle: DiffBundle) -> str:
 
 def public_hunk(changed: ChangedFile) -> str:
     """Unified diff safe to send to a model. Secret paths lose their hunk body."""
-    if is_secret_relpath(changed.path):
+    if is_secret_relpath(changed.path) or (
+        bool(changed.previous_path) and is_secret_relpath(changed.previous_path)
+    ):
         path = changed.path
         return (
             f"diff --git a/{path} b/{path}\n"
@@ -330,7 +333,9 @@ def _tool_output(
         args_text = "{}"
     record = jail.execute_tool(name, args_text)
     traces.append(record)
-    return {"type": "function_call_output", "call_id": call_id, "output": record.output}
+    nonce = secrets.token_hex(8)
+    wrapped = _wrap_untrusted("untrusted_tool_output", record.output, nonce)
+    return {"type": "function_call_output", "call_id": call_id, "output": wrapped}
 
 
 def _create(client: Any, key: str, **kwargs: Any) -> Any:

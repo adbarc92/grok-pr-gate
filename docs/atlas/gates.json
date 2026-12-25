@@ -17,7 +17,7 @@
       "id": "tool-jail-intake.G1",
       "form": "tool-jail-intake",
       "guards": ["I1", "I2", "I3"],
-      "check": "uv run --offline python -m pytest -q tests/test_tools_security.py tests/test_codex_edge_cases.py tests/test_v020_hardening.py -k \"rename or gnu or spec or secret or redos or jail or path\"",
+      "check": "uv run --offline python -m pytest -q tests/test_tools_security.py tests/test_codex_edge_cases.py tests/test_v020_hardening.py",
       "where": ["commit", "ci", "session-stop"],
       "mode": "shadow",
       "fixHint": "Restore separator-bounded canonical path containment, secret denylist, ReDoS guard, and rename-preserving risk-tier intake in tools.py, intake.py, and cli.py.",

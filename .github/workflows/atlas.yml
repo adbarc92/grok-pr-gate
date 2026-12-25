@@ -28,13 +28,17 @@ jobs:
       - name: Surface diff
         if: always()
         continue-on-error: false
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
-          node .atlas/atlas.mjs surface-diff --base origin/${{ github.base_ref }}
+          node .atlas/atlas.mjs surface-diff --base "origin/${BASE_REF}"
       - name: Form change
         if: always()
         continue-on-error: false
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
-          node .atlas/atlas.mjs check formchange --base origin/${{ github.base_ref }}
+          node .atlas/atlas.mjs check formchange --base "origin/${BASE_REF}"
       - name: Lint
         if: always()
         continue-on-error: false

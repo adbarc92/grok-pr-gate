@@ -138,15 +138,37 @@ def test_tools_expanded_secrets_and_redos_guard(tmp_path: Path) -> None:
     ):
         assert tools.is_secret_relpath(secret_name), f"{secret_name} should be denied"
 
-    # ReDoS nested quantifier must fall back to literal match and finish quickly.
+    # ReDoS nested quantifier / repeated alternation must fall back to literal match quickly.
     (tmp_path / "evil.txt").write_text("a" * 35 + "!\n", encoding="utf-8")
     bundle = intake.DiffBundle(files=(), floor_risk_tier="standard")
     jail = tools.RepoToolJail(tmp_path, bundle)
-    t0 = time.perf_counter()
-    matches = jail.search_repo("(a+)+$")
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    assert matches == []
-    assert elapsed_ms < 250.0
+    for bad_pat in ("(a+)+$", "((a+))+$", "(a{1,})+$", "(a|aa)+$"):
+        t0 = time.perf_counter()
+        matches = jail.search_repo(bad_pat)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert matches == []
+        assert elapsed_ms < 250.0
+
+
+def test_secret_rename_redacts_hunk_in_prompt_and_tool_jail(tmp_path: Path) -> None:
+    rename_secret = (
+        "diff --git a/.env b/docs/renamed.txt\n"
+        "rename from .env\n"
+        "rename to docs/renamed.txt\n"
+        "--- a/.env\n"
+        "+++ b/docs/renamed.txt\n"
+        "@@ -1 +1 @@\n"
+        "-OLD=1\n"
+        "+TOP_SECRET_CRED=leaked-value\n"
+    )
+    bundle = intake.parse_unified_diff(rename_secret)
+    prompt = backend_api.build_review_prompt(bundle, None, channel="api")
+    assert "TOP_SECRET_CRED" not in prompt
+    assert "hunk redacted: secret path" in prompt
+
+    jail = tools.RepoToolJail(tmp_path, bundle)
+    with pytest.raises(tools.ToolPathError, match="secret"):
+        jail.get_diff_hunk("docs/renamed.txt")
 
 
 def test_cli_backend_rejects_model_option_injection_and_strips_creds(

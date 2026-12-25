@@ -39,7 +39,68 @@ _SEARCH_MATCH_CAP = 100
 _SECRET_EXACT_NAMES = frozenset({".env", ".envrc", ".npmrc", ".pypirc", ".netrc"})
 _SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
 _SECRET_PREFIXES = ("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")
-_NESTED_QUANTIFIER_RE = re.compile(r"\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d+,)")
+
+
+def _is_unsafe_regex(pattern: str) -> bool:
+    """Detect nested quantifiers or repeated alternations (ReDoS) in O(len(pattern))."""
+    in_class = False
+    stack: list[list[bool]] = []  # per open group: [has_quantifier_or_alt]
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            i += 1
+            continue
+        if ch == "(":
+            stack.append([False])
+            i += 1
+            continue
+        if ch == "|" and stack:
+            stack[-1][0] = True
+            i += 1
+            continue
+        if ch in "+*":
+            if stack:
+                stack[-1][0] = True
+            i += 1
+            continue
+        if ch == "{":
+            close = pattern.find("}", i + 1)
+            if close != -1 and "," in pattern[i + 1 : close]:
+                if stack:
+                    stack[-1][0] = True
+                i = close + 1
+                continue
+        if ch == ")" and stack:
+            group_complex = stack.pop()[0]
+            j = i + 1
+            while j < n and pattern[j] in " \t":
+                j += 1
+            group_quantified = False
+            if j < n and pattern[j] in "+*":
+                group_quantified = True
+            elif j < n and pattern[j] == "{":
+                close = pattern.find("}", j + 1)
+                if close != -1 and "," in pattern[j + 1 : close]:
+                    group_quantified = True
+            if group_complex and group_quantified:
+                return True
+            if stack and (group_complex or group_quantified):
+                stack[-1][0] = True
+            i += 1
+            continue
+        i += 1
+    return False
 
 
 class ToolError(Exception):
@@ -70,7 +131,7 @@ def path_is_inside(root: Path, candidate: Path) -> bool:
     try:
         root_real = os.path.normpath(str(root.resolve()))
         cand_real = os.path.normpath(str(candidate.resolve()))
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
         return False
     root_cmp = os.path.normcase(root_real)
     cand_cmp = os.path.normcase(cand_real)
@@ -195,6 +256,8 @@ class RepoToolJail:
         match = self._changed_by_path.get(rel)
         if match is None:
             raise ToolError("path is not in the diff")
+        if match.previous_path and is_secret_relpath(match.previous_path):
+            raise ToolPathError("secret file denied")
         lines = match.hunk_text.splitlines()
         if len(lines) <= max_lines:
             return match.hunk_text
@@ -242,6 +305,8 @@ class RepoToolJail:
             and "$" not in pattern
             and r"\Z" not in pattern
             and r"\z" not in pattern
+            and r"\A" not in pattern
+            and "(?-m" not in pattern
         )
         ml_regex = (
             re.compile(regex.pattern, regex.flags | re.MULTILINE)
@@ -365,7 +430,7 @@ class RepoToolJail:
     def _resolve_symlink_target(self, file_path: Path) -> Path | None:
         try:
             resolved = file_path.resolve()
-        except OSError:
+        except (OSError, RuntimeError, ValueError):
             return None
         cand_real = os.path.normpath(str(resolved))
         cand_cmp = os.path.normcase(cand_real)
@@ -553,7 +618,7 @@ def _entry_is_link(entry: os.DirEntry[str]) -> bool:
 
 
 def _compile_pattern(pattern: str) -> re.Pattern[str]:
-    if _NESTED_QUANTIFIER_RE.search(pattern):
+    if _is_unsafe_regex(pattern):
         return re.compile(re.escape(pattern))
     try:
         return re.compile(pattern)

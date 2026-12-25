@@ -26,7 +26,7 @@ As of 2026-12-24, `main` is at `feadb9d` (PR #17), with v0.2.0 launch hardening 
 
 ## Tests
 
-The 13 files under `tests/` define 144 test functions covering 237 cases. Run `uv run --offline ruff check .` and `uv run --offline pytest -q`.
+The 14 test files under `tests/` define 154+ test functions covering 247+ offline cases (plus `tests/atlas_sabotage.py` proving all 3 Atlas shadow gates fail on deliberate invariant violations). Run `uv run --offline ruff check .` and `uv run --offline pytest -q`.
 
 | File | Functions |
 | --- | --- |

@@ -193,7 +193,7 @@ def _read_spec(repo_root: Path, spec: Path) -> str:
         raise BackendError("spec path escapes repository root")
     try:
         resolved = path.resolve()
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
         raise BackendError("cannot resolve spec file") from None
     if not resolved.is_file():
         raise BackendError("spec file not found")
