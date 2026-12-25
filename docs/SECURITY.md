@@ -1,6 +1,6 @@
 # Security & Threat Model — `grok-pr-gate`
 
-Owner: Alexander D. Barclay · Updated: 2026-12-24
+Owner: Repository Maintainers · Updated: 2026-12-24
 
 ## Trust boundaries
 1. **Untrusted PR diff / repository content -> Grok reviewer (`intake.py`, `tools.py`, `backend_api.py`, `backend_cli.py`):** Diffs, filenames, code comments, and specs are attacker-controlled. Diff/spec payloads are nonce-delimited (`<untrusted_diff_*>`, `<untrusted_spec_*>`); the API reviewer exposes only 4 read-only, path-jailed tools with zero shell/write/network capability.
@@ -24,8 +24,8 @@ Owner: Alexander D. Barclay · Updated: 2026-12-24
 - Defending against a compromised `grok` CLI binary or compromised xAI API endpoint.
 
 ## Accepted risks
-- `worker.py:_run_check` uses `shell=True` for operator-supplied `--check` strings (Owner: Alexander D. Barclay; checks are caller-owned, run only after pre-check fence passes, and frozen paths are re-verified post-check).
-- `sandbox-shell` `--deny` rules are best-effort CLI guardrails backed by post-run mechanical fence grading rather than a kernel seccomp sandbox (Owner: Alexander D. Barclay).
+- `worker.py:_run_check` uses `shell=True` for operator-supplied `--check` strings (Owner: Repository Maintainers; checks are caller-owned, run only after pre-check fence passes, and frozen paths are re-verified post-check).
+- `sandbox-shell` `--deny` rules are best-effort CLI guardrails backed by post-run mechanical fence grading rather than a kernel seccomp sandbox (Owner: Repository Maintainers).
 
 ## Security seams & Atlas Forms
 - `docs/atlas/forms/worker-fence.md` (`src/grok_pr_gate/fence.py`, `src/grok_pr_gate/worker.py`)

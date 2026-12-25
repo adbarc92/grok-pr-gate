@@ -1,6 +1,6 @@
 ---
 form: verdict-gate
-owner: Alexander D. Barclay
+owner: Repository Maintainers
 status: active
 globs: ["src/grok_pr_gate/schema.py", "src/grok_pr_gate/backend_api.py", "src/grok_pr_gate/backend_cli.py", "action.yml"]
 level: E1

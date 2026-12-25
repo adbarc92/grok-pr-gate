@@ -39,6 +39,13 @@ _SEARCH_MATCH_CAP = 100
 _SECRET_EXACT_NAMES = frozenset({".env", ".envrc", ".npmrc", ".pypirc", ".netrc"})
 _SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
 _SECRET_PREFIXES = ("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")
+# Regex syntax that can see or cross the line breaks ``splitlines`` removes: ``^``
+# and ``$``, every ``(?`` group except ``(?:`` and ``(?i`` (lookarounds, atomic
+# groups, flags), possessive repeats, and every letter or digit escape except
+# ``\b \d \t \w``. Without it, a match depends only on the characters it consumes,
+# so any match within a line is also a match in the whole file. ``\b`` qualifies
+# because every line break is a non-word character, just like the end of a string.
+_LINE_SENSITIVE_SYNTAX = re.compile(r"[\^$]|\(\?(?!i?[:)])|[*+?}]\+|\\(?![bdtw])\w")
 
 
 def _is_unsafe_regex(pattern: str) -> bool:
@@ -297,22 +304,9 @@ class RepoToolJail:
         if glob is not None and (not isinstance(glob, str) or "\x00" in glob):
             raise ToolError("glob must be a string")
         regex = _compile_pattern(pattern)
-        # Fast whole-file pre-filter skips line-splitting on non-matching files
-        # when the pattern is line-safe (no DOTALL or end-of-line anchors that
-        # interact with CRLF).
-        fast_prefilter = (
-            not (regex.flags & re.DOTALL)
-            and "$" not in pattern
-            and r"\Z" not in pattern
-            and r"\z" not in pattern
-            and r"\A" not in pattern
-            and "(?-m" not in pattern
-        )
-        ml_regex = (
-            re.compile(regex.pattern, regex.flags | re.MULTILINE)
-            if fast_prefilter
-            else None
-        )
+        # Fast whole-file pre-filter skips line-splitting on non-matching files. It
+        # runs only when it cannot miss a match that the line scan would find.
+        fast_prefilter = _LINE_SENSITIVE_SYNTAX.search(regex.pattern) is None
         matches: list[dict[str, Any]] = []
         stack: list[tuple[str, str]] = [(self._root_real, "")]
         while stack:
@@ -349,7 +343,7 @@ class RepoToolJail:
                             text = _try_read_text_fd(entry.path, follow_symlinks=False)
                         if text is None:
                             continue
-                        if ml_regex is not None and ml_regex.search(text) is None:
+                        if fast_prefilter and regex.search(text) is None:
                             continue
                         for line_number, line in enumerate(text.splitlines(), start=1):
                             if regex.search(line):

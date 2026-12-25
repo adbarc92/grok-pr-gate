@@ -1,6 +1,6 @@
 ---
 form: worker-fence
-owner: Alexander D. Barclay
+owner: Repository Maintainers
 status: active
 globs: ["src/grok_pr_gate/fence.py", "src/grok_pr_gate/worker.py", "src/grok_pr_gate/worker_cli.py"]
 level: E1

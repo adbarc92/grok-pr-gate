@@ -1,6 +1,6 @@
 ---
 form: tool-jail-intake
-owner: Alexander D. Barclay
+owner: Repository Maintainers
 status: active
 globs: ["src/grok_pr_gate/tools.py", "src/grok_pr_gate/intake.py"]
 level: E1
