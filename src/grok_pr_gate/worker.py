@@ -428,6 +428,32 @@ def run_worker(
             return finish("SCOPE_VIOLATION", WORKER_EXIT_SCOPE_VIOLATION, **common)
 
         results = _run_checks(check_list, root, check_timeout)
+        if check_list:
+            # Re-grade after checks so edits inside --allow cannot mutate frozen
+            # paths (such as .github/, tests/, or .git/hooks) during check execution.
+            post_grade, post_error = _grade_safely(before, root, allow_list, read_only)
+            if post_grade is None:
+                return finish(
+                    "COULD_NOT_RUN",
+                    WORKER_EXIT_COULD_NOT_RUN,
+                    grade=grade,
+                    check_results=results,
+                    output=output,
+                    usage=usage,
+                    error=scrub_secrets(post_error) if post_error else "post-check grading failed",
+                    verdict=verdict,
+                )
+            if post_grade.tampered_paths:
+                return finish(
+                    "TAMPERED",
+                    WORKER_EXIT_TAMPERED,
+                    grade=post_grade,
+                    check_results=results,
+                    output=output,
+                    usage=usage,
+                    error="frozen path modified during check execution",
+                    verdict=verdict,
+                )
         if any(result.exit_code != 0 or result.timed_out for result in results):
             return finish(
                 "CHECKS_FAILED", WORKER_EXIT_CHECKS_FAILED, check_results=results, **common

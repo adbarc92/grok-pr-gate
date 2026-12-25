@@ -20,9 +20,12 @@ from grok_pr_gate.intake import (
 )
 from grok_pr_gate.render import render_json, render_markdown, render_rich
 from grok_pr_gate.schema import EXIT_ERROR, ReviewVerdict, enforce_verdict_invariants
-from grok_pr_gate.tools import is_secret_relpath
+from grok_pr_gate.tools import MAX_FILE_BYTES, is_secret_relpath, path_is_inside
 
-_KEY_RE_SOURCE = r"xai-[A-Za-z0-9_\-]{6,}"
+_KEY_RE_SOURCE = (
+    r"(?:xai-[A-Za-z0-9_\-]{6,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}"
+    r"|sk-(?:ant-|proj-)?[A-Za-z0-9_\-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16})"
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -184,17 +187,26 @@ def _load_review_diff(root: Path, args: argparse.Namespace) -> DiffBundle:
 
 
 def _read_spec(repo_root: Path, spec: Path) -> str:
-    path = spec if spec.is_absolute() else repo_root / spec
-    if not path.is_file():
+    root = repo_root.resolve()
+    path = spec if spec.is_absolute() else root / spec
+    if not path_is_inside(root, path):
+        raise BackendError("spec path escapes repository root")
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        raise BackendError("cannot resolve spec file") from None
+    if not resolved.is_file():
         raise BackendError("spec file not found")
     try:
-        rel = path.resolve().relative_to(repo_root.resolve()).as_posix()
+        rel = resolved.relative_to(root).as_posix()
     except ValueError:
-        rel = path.name
-    if is_secret_relpath(rel) or path.name.casefold() == ".env":
+        raise BackendError("spec path escapes repository root") from None
+    if is_secret_relpath(rel) or resolved.name.casefold() == ".env":
         raise BackendError("spec path is a secret file")
     try:
-        data = path.read_bytes()
+        if resolved.stat().st_size > MAX_FILE_BYTES:
+            raise BackendError("spec file exceeds size limit")
+        data = resolved.read_bytes()
     except OSError:
         raise BackendError("cannot read spec file") from None
     if b"\x00" in data:

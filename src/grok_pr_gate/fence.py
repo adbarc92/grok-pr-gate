@@ -126,14 +126,23 @@ def grade_workspace(
     changed = sorted(
         rel for rel in before.files.keys() | after.keys() if before.files.get(rel) != after.get(rel)
     )
+    frozen_folded = tuple(prefix.casefold() for prefix in frozen)
+    allowed_cmp = (
+        tuple(prefix.casefold() for prefix in allowed) if _CASE_INSENSITIVE_FS else tuple(allowed)
+    )
     tampered: list[str] = []
     violations: list[str] = []
     for rel in changed:
-        if read_only or _under_any(rel, frozen, fold=True) or _symlink_escapes_or_hits_frozen(
-            base, rel, after.get(rel), frozen
+        if (
+            read_only
+            or _under_any_precomputed(rel.casefold(), frozen_folded)
+            or _symlink_escapes_or_hits_frozen(base, rel, after.get(rel), frozen_folded)
         ):
             tampered.append(rel)
-        elif allowed and not _under_any(rel, allowed, fold=_CASE_INSENSITIVE_FS):
+        elif allowed_cmp and not _under_any_precomputed(
+            rel.casefold() if _CASE_INSENSITIVE_FS else rel,
+            allowed_cmp,
+        ):
             violations.append(rel)
     return GradeResult(changed_files=changed, tampered_paths=tampered, scope_violations=violations)
 
@@ -142,7 +151,7 @@ def _symlink_escapes_or_hits_frozen(
     base: Path,
     rel: str,
     marker: str | None,
-    frozen: Sequence[str],
+    frozen_folded: Sequence[str],
 ) -> bool:
     """Flag a newly created or retargeted symlink that escapes ``base`` or targets a frozen path."""
     if marker is None or not marker.startswith("symlink:"):
@@ -154,7 +163,8 @@ def _symlink_escapes_or_hits_frozen(
         return True
     base_norm = os.path.normcase(os.path.normpath(str(base)))
     resolved_norm = os.path.normcase(os.path.normpath(str(resolved)))
-    if resolved_norm != base_norm and not resolved_norm.startswith(base_norm + os.sep):
+    base_prefix = base_norm if base_norm.endswith(os.sep) else base_norm + os.sep
+    if resolved_norm != base_norm and not resolved_norm.startswith(base_prefix):
         return True
     try:
         target_rel = resolved.relative_to(base).as_posix()
@@ -162,7 +172,7 @@ def _symlink_escapes_or_hits_frozen(
         return True
     if not target_rel or target_rel == ".":
         return False
-    return _under_any(target_rel, frozen, fold=True)
+    return _under_any_precomputed(target_rel.casefold(), frozen_folded)
 
 
 def _normalize_all(paths: Sequence[str] | None) -> list[str]:
@@ -183,10 +193,8 @@ def _validate_root(root: Path | str) -> Path:
     return resolved
 
 
-def _under_any(rel: str, prefixes: Sequence[str], *, fold: bool) -> bool:
-    target = rel.casefold() if fold else rel
-    for prefix in prefixes:
-        bound = prefix.casefold() if fold else prefix
+def _under_any_precomputed(target: str, bounds: Sequence[str]) -> bool:
+    for bound in bounds:
         if target == bound or target.startswith(bound + "/"):
             return True
     return False
@@ -209,36 +217,36 @@ def _walk(start: str, start_rel: str, files: dict[str, str], *, skip_dirs: bool)
         dir_path, rel_dir = stack.pop()
         try:
             with os.scandir(dir_path) as iterator:
-                entries = list(iterator)
+                for entry in iterator:
+                    rel = f"{rel_dir}/{entry.name}" if rel_dir else entry.name
+                    if _entry_is_link(entry):
+                        files[rel] = _symlink_marker(entry.path)
+                        continue
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                    except OSError:
+                        is_dir = False
+                    if not is_dir:
+                        files[rel] = _hash_file(entry.path)
+                        continue
+                    name = _fs_name(entry.name)
+                    if skip_dirs and rel_dir == "" and name == _fs_name(".git"):
+                        _snapshot_git_controls(entry.path, rel, files)
+                    elif skip_dirs and name in _SKIP_FS_NAMES:
+                        continue
+                    else:
+                        stack.append((entry.path, rel))
         except OSError:
             if rel_dir == "":
                 raise FenceError("cannot read workspace root") from None
             files[rel_dir] = _UNREADABLE
-            continue
-        for entry in entries:
-            rel = f"{rel_dir}/{entry.name}" if rel_dir else entry.name
-            if _entry_is_link(entry):
-                files[rel] = _symlink_marker(entry.path)
-                continue
-            try:
-                is_dir = entry.is_dir(follow_symlinks=False)
-            except OSError:
-                is_dir = False
-            if not is_dir:
-                files[rel] = _hash_file(entry.path)
-                continue
-            name = _fs_name(entry.name)
-            if skip_dirs and rel_dir == "" and name == _fs_name(".git"):
-                _snapshot_git_controls(entry.path, rel, files)
-            elif skip_dirs and name in _SKIP_FS_NAMES:
-                continue
-            else:
-                stack.append((entry.path, rel))
 
 
 def _snapshot_git_controls(git_dir: str, rel: str, files: dict[str, str]) -> None:
-    """Record ``.git/config`` and the ``.git/hooks`` tree; skip the object store."""
+    """Record ``.git/config``, ``.git/HEAD``, ``.git/info/attributes``, and ``.git/hooks``."""
     _record_path(os.path.join(git_dir, "config"), f"{rel}/config", files)
+    _record_path(os.path.join(git_dir, "HEAD"), f"{rel}/HEAD", files)
+    _record_path(os.path.join(git_dir, "info", "attributes"), f"{rel}/info/attributes", files)
     hooks = os.path.join(git_dir, "hooks")
     hooks_rel = f"{rel}/hooks"
     try:

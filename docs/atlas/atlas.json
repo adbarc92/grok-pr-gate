@@ -1,0 +1,29 @@
+{
+  "version": 2,
+  "kitVersion": "2.0.0",
+  "modules": [
+    {
+      "name": "worker-fence",
+      "globs": ["src/grok_pr_gate/fence.py", "src/grok_pr_gate/worker.py", "src/grok_pr_gate/worker_cli.py"]
+    },
+    {
+      "name": "tool-jail-intake",
+      "globs": ["src/grok_pr_gate/tools.py", "src/grok_pr_gate/intake.py"]
+    },
+    {
+      "name": "verdict-gate",
+      "globs": ["src/grok_pr_gate/schema.py", "src/grok_pr_gate/backend_api.py", "src/grok_pr_gate/backend_cli.py", "src/grok_pr_gate/pricing.py", "action.yml"]
+    },
+    {
+      "name": "cli-render",
+      "globs": ["src/grok_pr_gate/cli.py", "src/grok_pr_gate/render.py", "src/grok_pr_gate/__init__.py"]
+    }
+  ],
+  "unmappedOnPurpose": ["examples/**", "fixtures/**", "tests/**"],
+  "checks": {
+    "docs": "shadow",
+    "formchange": "shadow",
+    "lint": "shadow",
+    "duty": "shadow"
+  }
+}

@@ -1,8 +1,8 @@
 # Status
 
-As of 2026-12-21, `main` is at `ed2c9e3` (PR #13). See the [roadmap](ROADMAP.md) and [work graph](work-graph.json).
+As of 2026-12-24, `main` is at `feadb9d` (PR #17), with v0.2.0 launch hardening and Atlas v2 adoption on `feat/w3-v020-polish`. See the [roadmap](ROADMAP.md), [security model](SECURITY.md), and [work graph](work-graph.json).
 
-This `v0.2.0` packaging update adds the README and project links to the package metadata. The README now matches the license in `LICENSE` and `pyproject.toml`. The version and dependencies are unchanged.
+`LICENSE`, `pyproject.toml`, `README.md`, and docs are aligned on the MIT license. The version (`0.2.0`) and runtime dependencies are unchanged.
 
 ## Shipped
 
@@ -19,13 +19,14 @@ This `v0.2.0` packaging update adds the README and project links to the package 
 | Docs sync (PR #9) | README documents `research` mode; ROADMAP live-demo wording fixed | `README.md`, `docs/ROADMAP.md` |
 | Codex Wave 4 (PR #11) | 10 diff-parsing and envelope-verdict bugs fixed; regressions in `tests/test_codex_edge_cases.py` | see PR #11 |
 | GitHub Action (PR #12, `d38cedb`) | The composite action pins `setup-uv` by SHA and reads inputs only through `env:`. It exposes `verdict`, `exit-code` and `report-path` and preserves exit codes `0/1/2`. | `action.yml`, `tests/test_action_yml.py` |
-| License (PR #13/#15) | Reverted MITNC-1.0 back to MIT (per ADR 0036). | `LICENSE`, `pyproject.toml` |
+| License (PR #15/#16) | Aligned on MIT across `LICENSE`, `pyproject.toml`, `README.md`, and docs. | `LICENSE`, `pyproject.toml` |
+| v0.2.0 launch hardening | Rename-aware floor risk tier, GNU diff tab-timestamp & quoted `copy to`, `--spec` path-jail, nonce-delimited prompt-injection framing, ReDoS guard, post-check worker tamper re-grading, `search_repo` / `extract_json_object` perf optimization, `docs/SECURITY.md`, Atlas v2 shadow Forms | `src/grok_pr_gate/`, `docs/SECURITY.md`, `docs/atlas/` |
 | Recorded demos | `planted-fail-open` (FAIL, both planted defects), `clean-refactor` (PASS); both `--backend cli` | `examples/`, `fixtures/` |
 | CI | `uv run ruff check .` and `uv run pytest -v` on `ubuntu-latest` and `windows-latest` | `.github/workflows/ci.yml` |
 
 ## Tests
 
-The 13 files under `tests/` define 144 test functions covering 237 cases. Run `uv run --offline ruff check .` and `uv run --offline pytest -q`.
+The 14 test files under `tests/` define 154+ test functions covering 247+ offline cases (plus `tests/atlas_sabotage.py` proving all 3 Atlas shadow gates fail on deliberate invariant violations). Run `uv run --offline ruff check .` and `uv run --offline pytest -q`.
 
 | File | Functions |
 | --- | --- |

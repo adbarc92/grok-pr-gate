@@ -20,8 +20,94 @@ from grok_pr_gate.intake import ChangedFile, DiffBundle, classify_risk_tier
 
 MAX_READ_LINES = 200
 MAX_FILE_BYTES = 2 * 1024 * 1024
-_SKIP_DIRS = frozenset({".git", ".venv", "node_modules"})
+_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".venv",
+        "node_modules",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        "dist",
+        "build",
+        ".tox",
+        ".nox",
+    }
+)
 _SEARCH_MATCH_CAP = 100
+_SECRET_EXACT_NAMES = frozenset({".env", ".envrc", ".npmrc", ".pypirc", ".netrc"})
+_SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
+_SECRET_PREFIXES = ("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")
+# Regex syntax that can see or cross the line breaks ``splitlines`` removes: ``^``
+# and ``$``, every ``(?`` group except ``(?:`` and ``(?i`` (lookarounds, atomic
+# groups, flags), possessive repeats, and every letter or digit escape except
+# ``\b \d \t \w``. Without it, a match depends only on the characters it consumes,
+# so any match within a line is also a match in the whole file. ``\b`` qualifies
+# because every line break is a non-word character, just like the end of a string.
+_LINE_SENSITIVE_SYNTAX = re.compile(r"[\^$]|\(\?(?!i?[:)])|[*+?}]\+|\\(?![bdtw])\w")
+
+
+def _is_unsafe_regex(pattern: str) -> bool:
+    """Detect nested quantifiers or repeated alternations (ReDoS) in O(len(pattern))."""
+    in_class = False
+    stack: list[list[bool]] = []  # per open group: [has_quantifier_or_alt]
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            i += 1
+            continue
+        if ch == "(":
+            stack.append([False])
+            i += 1
+            continue
+        if ch == "|" and stack:
+            stack[-1][0] = True
+            i += 1
+            continue
+        if ch in "+*":
+            if stack:
+                stack[-1][0] = True
+            i += 1
+            continue
+        if ch == "{":
+            close = pattern.find("}", i + 1)
+            if close != -1 and "," in pattern[i + 1 : close]:
+                if stack:
+                    stack[-1][0] = True
+                i = close + 1
+                continue
+        if ch == ")" and stack:
+            group_complex = stack.pop()[0]
+            j = i + 1
+            while j < n and pattern[j] in " \t":
+                j += 1
+            group_quantified = False
+            if j < n and pattern[j] in "+*":
+                group_quantified = True
+            elif j < n and pattern[j] == "{":
+                close = pattern.find("}", j + 1)
+                if close != -1 and "," in pattern[j + 1 : close]:
+                    group_quantified = True
+            if group_complex and group_quantified:
+                return True
+            if stack and (group_complex or group_quantified):
+                stack[-1][0] = True
+            i += 1
+            continue
+        i += 1
+    return False
 
 
 class ToolError(Exception):
@@ -52,30 +138,31 @@ def path_is_inside(root: Path, candidate: Path) -> bool:
     try:
         root_real = os.path.normpath(str(root.resolve()))
         cand_real = os.path.normpath(str(candidate.resolve()))
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
         return False
     root_cmp = os.path.normcase(root_real)
     cand_cmp = os.path.normcase(cand_real)
     if cand_cmp == root_cmp:
         return True
-    return cand_cmp.startswith(root_cmp + os.sep)
+    prefix = root_cmp if root_cmp.endswith(os.sep) else root_cmp + os.sep
+    return cand_cmp.startswith(prefix)
 
 
 def is_secret_relpath(rel_posix: str) -> bool:
-    """Deny ``.env`` (except ``.env.example``), keys, ``id_rsa*``, and ``.git``."""
+    """Deny ``.env`` (except ``.env.example``), keys, SSH private keys, rc creds, and ``.git``."""
     parts = [part for part in rel_posix.replace("\\", "/").split("/") if part not in ("", ".")]
     if not parts:
         return False
     if any(part.casefold() == ".git" for part in parts):
         return True
     name = parts[-1].casefold()
-    if name == ".env":
+    if name in _SECRET_EXACT_NAMES:
         return True
     if name.startswith(".env.") and name != ".env.example":
         return True
-    if name.endswith(".pem") or name.endswith(".key"):
+    if name.endswith(_SECRET_SUFFIXES):
         return True
-    if name.startswith("id_rsa"):
+    if name.startswith(_SECRET_PREFIXES):
         return True
     return False
 
@@ -132,13 +219,28 @@ class RepoToolJail:
             raise TypeError("diff_bundle must be a DiffBundle")
         self.repo_root = root
         self._root = root.resolve()
+        self._root_real = os.path.normpath(str(self._root))
+        self._root_cmp = os.path.normcase(self._root_real)
+        self._root_prefix = (
+            self._root_cmp if self._root_cmp.endswith(os.sep) else self._root_cmp + os.sep
+        )
         self.diff_bundle = diff_bundle
+        self._changed_by_path: dict[str, ChangedFile] = {}
+        for changed in diff_bundle.files:
+            key = changed.path.replace("\\", "/")
+            if key not in self._changed_by_path:
+                self._changed_by_path[key] = changed
 
     def list_changed_files(self) -> list[dict[str, Any]]:
         listed: list[dict[str, Any]] = []
         for changed in self.diff_bundle.files:
-            tier = classify_risk_tier([changed.path])
-            secret = is_secret_relpath(changed.path)
+            tier_paths = [changed.path]
+            if changed.previous_path and changed.previous_path != changed.path:
+                tier_paths.append(changed.previous_path)
+            tier = classify_risk_tier(tier_paths)
+            secret = is_secret_relpath(changed.path) or (
+                bool(changed.previous_path) and is_secret_relpath(changed.previous_path)
+            )
             listed.append(
                 {
                     "path": changed.path,
@@ -158,9 +260,11 @@ class RepoToolJail:
         rel = _user_relpath(path)
         if is_secret_relpath(rel):
             raise ToolPathError("secret file denied")
-        match = _find_changed(self.diff_bundle.files, rel)
+        match = self._changed_by_path.get(rel)
         if match is None:
             raise ToolError("path is not in the diff")
+        if match.previous_path and is_secret_relpath(match.previous_path):
+            raise ToolPathError("secret file denied")
         lines = match.hunk_text.splitlines()
         if len(lines) <= max_lines:
             return match.hunk_text
@@ -200,29 +304,54 @@ class RepoToolJail:
         if glob is not None and (not isinstance(glob, str) or "\x00" in glob):
             raise ToolError("glob must be a string")
         regex = _compile_pattern(pattern)
+        # Fast whole-file pre-filter skips line-splitting on non-matching files. It
+        # runs only when it cannot miss a match that the line scan would find.
+        fast_prefilter = _LINE_SENSITIVE_SYNTAX.search(regex.pattern) is None
         matches: list[dict[str, Any]] = []
-        for dirpath, dirnames, filenames in os.walk(self._root, followlinks=False):
-            dirnames[:] = [name for name in dirnames if name.casefold() not in _SKIP_DIRS]
-            for filename in filenames:
-                if len(matches) >= limit:
-                    return matches
-                file_path = Path(dirpath) / filename
-                rel = self._search_rel(file_path)
-                if rel is None:
-                    continue
-                if glob is not None and not _glob_matches(rel, glob):
-                    continue
-                target = self._search_target(file_path, rel)
-                if target is None:
-                    continue
-                text = _try_read_text(target)
-                if text is None:
-                    continue
-                for line_number, line in enumerate(text.splitlines(), start=1):
-                    if regex.search(line):
-                        matches.append({"path": rel, "line": line_number, "text": line})
-                        if len(matches) >= limit:
-                            return matches
+        stack: list[tuple[str, str]] = [(self._root_real, "")]
+        while stack:
+            dir_path, rel_dir = stack.pop()
+            try:
+                with os.scandir(dir_path) as iterator:
+                    for entry in iterator:
+                        name = entry.name
+                        rel = f"{rel_dir}/{name}" if rel_dir else name
+                        if _entry_is_link(entry):
+                            # Never recurse into symlinked directories; resolve
+                            # symlinked files strictly through the jail.
+                            if is_secret_relpath(rel):
+                                continue
+                            if glob is not None and not _glob_matches(rel, glob):
+                                continue
+                            target = self._resolve_symlink_target(Path(entry.path))
+                            if target is None:
+                                continue
+                            text = _try_read_text_fd(str(target), follow_symlinks=True)
+                        else:
+                            try:
+                                is_dir = entry.is_dir(follow_symlinks=False)
+                            except OSError:
+                                continue
+                            if is_dir:
+                                if name.casefold() not in _SKIP_DIRS:
+                                    stack.append((entry.path, rel))
+                                continue
+                            if is_secret_relpath(rel):
+                                continue
+                            if glob is not None and not _glob_matches(rel, glob):
+                                continue
+                            text = _try_read_text_fd(entry.path, follow_symlinks=False)
+                        if text is None:
+                            continue
+                        if fast_prefilter and regex.search(text) is None:
+                            continue
+                        for line_number, line in enumerate(text.splitlines(), start=1):
+                            if regex.search(line):
+                                matches.append({"path": rel, "line": line_number, "text": line})
+                                if len(matches) >= limit:
+                                    return matches
+            except OSError:
+                continue
         return matches
 
     def execute_tool(self, name: str, arguments_json: str) -> ToolExecutionRecord:
@@ -292,35 +421,17 @@ class RepoToolJail:
         _assert_regular_file(resolved)
         return resolved
 
-    def _search_rel(self, file_path: Path) -> str | None:
-        try:
-            rel = file_path.relative_to(self._root).as_posix()
-        except ValueError:
-            return None
-        if is_secret_relpath(rel):
-            return None
-        return rel
-
-    def _search_target(self, file_path: Path, rel: str) -> Path | None:
-        del rel
-        if not path_is_inside(self._root, file_path):
-            return None
+    def _resolve_symlink_target(self, file_path: Path) -> Path | None:
         try:
             resolved = file_path.resolve()
-        except OSError:
+        except (OSError, RuntimeError, ValueError):
             return None
-        if not path_is_inside(self._root, resolved):
+        cand_real = os.path.normpath(str(resolved))
+        cand_cmp = os.path.normcase(cand_real)
+        if not cand_cmp.startswith(self._root_prefix):
             return None
-        try:
-            if is_secret_relpath(_relative_posix(self._root, resolved)):
-                return None
-        except ToolPathError:
-            return None
-        if not resolved.is_file():
-            return None
-        try:
-            _assert_regular_file(resolved)
-        except ToolPathError:
+        sliced = cand_real[len(self._root_real) :].lstrip("\\/").replace("\\", "/")
+        if not sliced or is_secret_relpath(sliced):
             return None
         return resolved
 
@@ -455,7 +566,54 @@ def _assert_regular_file(path: Path) -> None:
         raise ToolPathError("not a regular file")
 
 
+def _try_read_text_fd(path: str, *, follow_symlinks: bool) -> str | None:
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    if not follow_symlinks:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE_BYTES:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_FILE_BYTES:
+                return None
+            chunks.append(chunk)
+        data = b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if b"\x00" in data:
+        return None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _entry_is_link(entry: os.DirEntry[str]) -> bool:
+    try:
+        if entry.is_symlink():
+            return True
+        is_junction = getattr(entry, "is_junction", None)
+        return bool(is_junction()) if callable(is_junction) else False
+    except OSError:
+        return True
+
+
 def _compile_pattern(pattern: str) -> re.Pattern[str]:
+    if _is_unsafe_regex(pattern):
+        return re.compile(re.escape(pattern))
     try:
         return re.compile(pattern)
     except re.error:
