@@ -36,6 +36,7 @@ from grok_pr_gate.backend_api import BackendError
 from grok_pr_gate.backend_cli import (
     _load_envelope,
     _looks_like_envelope,
+    _reports_error,
     _usage_from_envelope,
     _verdict_from_envelope,
     grok_executable,
@@ -751,7 +752,7 @@ def _parse_completed(
         return None, "grok returned invalid JSON"
     if not _looks_like_envelope(envelope):
         return None, "grok returned an unrecognized JSON envelope"
-    if envelope.get("is_error") is True:
+    if _reports_error(envelope):
         return envelope, "grok reported an error"
     return envelope, None
 

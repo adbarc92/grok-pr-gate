@@ -12,6 +12,7 @@ from grok_pr_gate import backend_cli
 from grok_pr_gate.backend_api import BackendError, build_review_prompt, review_with_api
 from grok_pr_gate.backend_cli import review_with_cli
 from grok_pr_gate.intake import parse_unified_diff
+from grok_pr_gate.worker import run_worker
 
 KEY = "opaque-credential-0001"
 VERDICT = {
@@ -292,6 +293,21 @@ def test_cli_only_a_false_error_flag_counts_as_success(monkeypatch, tmp_path, fl
 def test_cli_absent_or_false_error_flag_is_success(monkeypatch, tmp_path, flag):
     _cli_run(monkeypatch, _envelope(is_error=flag))
     assert _cli(tmp_path)[1] == 0
+
+
+@pytest.mark.parametrize("flag", [True, 1, "true", "false", "", [], {}], ids=repr)
+def test_worker_only_a_false_error_flag_counts_as_success(monkeypatch, tmp_path, flag):
+    _cli_run(monkeypatch, _envelope(is_error=flag))
+    report = run_worker(cwd=tmp_path, prompt="go", grok_bin="fake-grok")
+    assert (report.status, report.exit_code) == ("COULD_NOT_RUN", 75)
+    assert report.error == "grok reported an error"
+
+
+@pytest.mark.parametrize("flag", [None, False])
+def test_worker_absent_or_false_error_flag_is_success(monkeypatch, tmp_path, flag):
+    _cli_run(monkeypatch, _envelope(is_error=flag))
+    report = run_worker(cwd=tmp_path, prompt="go", grok_bin="fake-grok")
+    assert (report.status, report.exit_code, report.error) == ("PASS", 0, None)
 
 
 def test_cli_last_envelope_wins_after_log_noise(monkeypatch, tmp_path):

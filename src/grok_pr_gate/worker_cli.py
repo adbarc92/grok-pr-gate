@@ -217,9 +217,15 @@ def _emit(report: WorkerReport, output_format: str, report_path: Path | None) ->
             if exit_code == 0:
                 exit_code = WORKER_EXIT_COULD_NOT_RUN
     if output_format == "json":
-        sys.stdout.write(payload)
+        write_stdout(payload, is_json=True)
     else:
-        render_worker_rich(report, Console(highlight=False))
+        console = Console(highlight=False)
+        if console.legacy_windows:
+            # Captured text cannot use the Win32 color calls; raw ANSI would show as garbage.
+            console = Console(highlight=False, color_system=None)
+        with console.capture() as captured:
+            render_worker_rich(report, console)
+        write_stdout(captured.get())
     return exit_code
 
 

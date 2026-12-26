@@ -470,16 +470,17 @@ def test_worker_rich_output_labels_checks_and_keeps_the_output_tail():
     assert text.count("Q") == 1_500
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=UnicodeEncodeError,
-    reason="BUG_FOUND: worker_cli._emit bypasses render.write_stdout, so a legacy stdout "
-    "encoding replaces the worker exit code with a traceback",
-)
 @pytest.mark.parametrize("output_format", ["json", "rich"])
 def test_worker_exit_code_survives_a_legacy_stdout(monkeypatch, output_format):
     report = _report(status="TAMPERED", exit_code=2, worker_output="Δ")
     monkeypatch.setattr(worker_cli, "run_worker", Mock(return_value=report))
-    _legacy_stdout(monkeypatch)
+    stream = _legacy_stdout(monkeypatch)
     args = ["run", "--prompt", "go", "--format", output_format]
     assert _exit_code(worker_cli.main, args) == 2
+    stream.flush()
+    written = stream.buffer.getvalue().decode("cp1252")
+    assert "TAMPERED" in written
+    if output_format == "json":
+        assert json.loads(written)["worker_output"] == "Δ"
+    else:
+        assert "\\u0394" in written
