@@ -210,7 +210,7 @@ def test_broken_search_is_an_error_not_an_empty_result(monkeypatch, tmp_path, ou
     (tmp_path / "x.txt").write_bytes(b"x\n")
     run = Mock(side_effect=[outcome])
     monkeypatch.setattr(tools.subprocess, "run", run)
-    record = _jail(tmp_path).execute_tool("search_repo", '{"pattern": "(x+)+$"}')
+    record = _jail(tmp_path).execute_tool("search_repo", '{"pattern": "x+"}')
     assert message in record.error
     run.assert_called_once()
 

@@ -19,6 +19,10 @@ _LOCKFILES = frozenset(
         "package-lock.json",
         "cargo.lock",
         "pnpm-lock.yaml",
+        "yarn.lock",
+        "poetry.lock",
+        "go.sum",
+        "gemfile.lock",
     }
 )
 _CI_BASENAMES = frozenset(
@@ -65,16 +69,16 @@ _COMBINED_HEADERS = ("diff --cc ", "diff --combined ")
 _FILE_HEADERS = (_GIT_HEADER, *_COMBINED_HEADERS)
 _BINARY_PREFIX = "Binary files "
 _BINARY_SUFFIX = " differ"
-_C_ESCAPES = {
-    "a": "\a",
-    "b": "\b",
-    "f": "\f",
-    "n": "\n",
-    "r": "\r",
-    "t": "\t",
-    "v": "\v",
-    "\\": "\\",
-    '"': '"',
+_GIT_ESCAPE_BYTES: dict[str, bytes] = {
+    "a": b"\a",
+    "b": b"\b",
+    "f": b"\f",
+    "n": b"\n",
+    "r": b"\r",
+    "t": b"\t",
+    "v": b"\v",
+    "\\": b"\\",
+    '"': b'"',
 }
 
 
@@ -95,11 +99,14 @@ class ChangedFile:
     hunk_text: str
     # Every other path the headers name: a rename or copy source, or a conflicting header.
     related_paths: tuple[str, ...] = field(default=(), compare=False)
+    # The rename or copy source, when there is one.
+    previous_path: str | None = field(default=None, compare=False, repr=False)
 
     @property
     def paths(self) -> tuple[str, ...]:
         """All paths this change touches. Risk and secret checks must use these."""
-        return (self.path, *self.related_paths)
+        previous = (self.previous_path,) if self.previous_path else ()
+        return tuple(dict.fromkeys((self.path, *previous, *self.related_paths)))
 
 
 @dataclass(frozen=True)
@@ -152,18 +159,30 @@ def parse_unified_diff(diff_text: str) -> DiffBundle:
     cannot lower it. Hunks that do not match their declared line counts raise
     ``DiffParseError``: a lying count could otherwise swallow the next file.
     """
-    text = diff_text.replace("\r\n", "\n")
-    if "\n" not in text:
-        text = text.replace("\r", "\n")
-    # Otherwise a lone CR is file content. Splitting on it would let one source
-    # line forge a ``diff --git`` header.
+    text = diff_text
+    if "\r" in text:
+        text = text.replace("\r\n", "\n")
+        if "\n" not in text:
+            text = text.replace("\r", "\n")
+        # Otherwise a lone CR is file content. Splitting on it would let one source
+        # line forge a ``diff --git`` header.
     if text.strip() == "":
         return DiffBundle(files=(), floor_risk_tier="standard")
     chunks = _split_chunks(text)
     if not chunks:
         raise DiffParseError("text is not a unified diff")
-    files = tuple(_parse_chunk(chunk) for chunk in chunks)
-    tier = classify_risk_tier([path for item in files for path in item.paths])
+    files = tuple(_parse_chunk_lines(chunk) for chunk in chunks)
+    # Classify current, previous, and every other named path so renaming a CI/auth
+    # file to a benign path, or a conflicting header, never lowers the floor risk tier.
+    all_paths: list[str] = []
+    for item in files:
+        all_paths.append(item.path)
+        # tests/atlas_sabotage.py disables this line, so it must stay the only one
+        # that covers the previous path.
+        if item.previous_path and item.previous_path != item.path:
+            all_paths.append(item.previous_path)
+        all_paths.extend(name for name in item.related_paths if name != item.previous_path)
+    tier = classify_risk_tier(all_paths)
     return DiffBundle(files=files, floor_risk_tier=tier)
 
 
@@ -197,6 +216,8 @@ def load_diff_from_git(
         "git",
         "-C",
         str(root),
+        "-c",
+        "core.fsmonitor=false",
         "-c",
         "core.quotepath=false",
         "-c",
@@ -254,7 +275,7 @@ def _is_gate_or_policy(lower_parts: list[str], base: str) -> bool:
         return True
     if base in _LOCKFILES:
         return True
-    if base == "dockerfile":
+    if base == "dockerfile" or base.startswith("dockerfile.") or base.endswith(".dockerfile"):
         return True
     if base in _CI_BASENAMES:
         return True
@@ -316,8 +337,8 @@ class _HunkTracker:
             raise DiffParseError("hunk does not match its header")
 
 
-def _split_chunks(text: str) -> list[str]:
-    """Split a diff into one chunk per file.
+def _split_chunks(text: str) -> list[list[str]]:
+    """Split a diff into one chunk of LF-terminated lines per file.
 
     Git, combined, and plain ``---``/``+++`` headers are all recognized in the
     same input, so no file can hide in another file's chunk. Hunk line counts are
@@ -369,7 +390,7 @@ def _split_chunks(text: str) -> list[str]:
             chunks[-1].append(line)
     if hunk.active:
         raise DiffParseError("hunk is shorter than its header declares")
-    return ["".join(chunk) for chunk in chunks]
+    return chunks
 
 
 def _is_plain_header(lines: list[str], index: int) -> bool:
@@ -405,11 +426,13 @@ def _section_owns_binary_line(section: str, line: str) -> bool:
     return body in (f"/dev/null and {right}", f"{left} and /dev/null")
 
 
-def _parse_chunk(chunk: str) -> ChangedFile:
-    lines = _split_lf(chunk)
+def _parse_chunk_lines(raw_lines: list[str]) -> ChangedFile:
+    lines = [line[:-1] if line.endswith("\n") else line for line in raw_lines]
     old_path: str | None = None
     new_path: str | None = None
+    renamed_from: str | None = None
     renamed_to: str | None = None
+    copied_from: str | None = None
     copied_to: str | None = None
     added = False
     deleted = False
@@ -436,13 +459,15 @@ def _parse_chunk(chunk: str) -> ChangedFile:
             deleted = True
         elif line.startswith("rename from "):
             renamed = True
-            named.append(_parse_metadata_path(line[len("rename from ") :]))
+            renamed_from = _parse_metadata_path(line[len("rename from ") :])
+            named.append(renamed_from)
         elif line.startswith("rename to "):
             renamed = True
             renamed_to = _parse_metadata_path(line[len("rename to ") :])
             named.append(renamed_to)
         elif line.startswith("copy from "):
-            named.append(_parse_metadata_path(line[len("copy from ") :]))
+            copied_from = _parse_metadata_path(line[len("copy from ") :])
+            named.append(copied_from)
         elif line.startswith("copy to "):
             copied_to = _parse_metadata_path(line[len("copy to ") :])
             named.append(copied_to)
@@ -465,13 +490,18 @@ def _parse_chunk(chunk: str) -> ChangedFile:
         raise DiffParseError("changed file is missing a path")
     additions, deletions = _count_combined_lines(lines) if combined else _count_hunk_lines(lines)
     related = dict.fromkeys(name for name in named if name and name not in ("/dev/null", path))
+    previous = renamed_from or copied_from or (
+        old_path if old_path not in (None, "/dev/null", path) else None
+    )
+    chunk_text = "".join(raw_lines)
     return ChangedFile(
         path=path,
         status=status,
         additions=additions,
         deletions=deletions,
-        hunk_text=chunk if chunk.endswith("\n") else chunk + "\n",
+        hunk_text=chunk_text if chunk_text.endswith("\n") else chunk_text + "\n",
         related_paths=tuple(related),
+        previous_path=previous,
     )
 
 
@@ -640,8 +670,9 @@ def _decode_git_quoted(token: str) -> str:
     while index < len(token):
         if token[index] == "\\" and index + 1 < len(token):
             nxt = token[index + 1]
-            if nxt in _C_ESCAPES:
-                out += _C_ESCAPES[nxt].encode("utf-8")
+            escaped = _GIT_ESCAPE_BYTES.get(nxt)
+            if escaped is not None:
+                out += escaped
                 index += 2
                 continue
             octal = token[index + 1 : index + 4]

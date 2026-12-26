@@ -40,6 +40,19 @@ _HOOK_ENV = {
     "GROK_CLAUDE_MCPS_ENABLED": "false",
     "GROK_CURSOR_HOOKS_ENABLED": "false",
 }
+_SAFE_MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]*")
+_STRIPPED_ENV_NAMES = frozenset(
+    {
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SESSION_TOKEN",
+        "SSH_AUTH_SOCK",
+    }
+)
 
 
 def review_with_cli(
@@ -60,6 +73,8 @@ def review_with_cli(
         raise BackendError("timeout must be >= 1")
     if max_turns < 1:
         raise BackendError("max_turns must be >= 1")
+    if not isinstance(model, str) or not _SAFE_MODEL_RE.fullmatch(model):
+        raise BackendError("invalid model identifier")
 
     executable = grok_bin if grok_bin else grok_executable()
     prompt = SYSTEM_PROMPT + "\n\n" + build_review_prompt(diff_bundle, spec_text, channel="cli")
@@ -95,7 +110,7 @@ def review_with_cli(
             "--prompt-file",
             temp_path,
         ]
-        env = os.environ.copy()
+        env = {k: v for k, v in os.environ.items() if k.upper() not in _STRIPPED_ENV_NAMES}
         env.update(_HOOK_ENV)
         try:
             completed = subprocess.run(
@@ -224,18 +239,27 @@ def _extract_json_object(text: str) -> dict[str, Any]:
     decoder = json.JSONDecoder()
     found: dict[str, Any] | None = None
     index = 0
-    while index < len(text):
-        if text[index] != "{":
-            index += 1
+    length = len(text)
+    while index < length:
+        pos = text.find("{", index)
+        if pos == -1:
+            break
+        # Valid JSON objects begin with a quoted key or immediate '}' after optional whitespace.
+        look = pos + 1
+        # isspace matches the \s in _OBJECT_START, so no candidate object is skipped here.
+        while look < length and text[look].isspace():
+            look += 1
+        if look >= length or text[look] not in '"}':
+            index = pos + 1
             continue
         try:
-            parsed, end = decoder.raw_decode(text, index)
+            parsed, end = decoder.raw_decode(text, pos)
         except (ValueError, RecursionError):
-            if _OBJECT_START.match(text, index):
+            if _OBJECT_START.match(text, pos):
                 # A truncated or corrupt object. Scanning on would accept an object
                 # nested inside it as the envelope and lose its is_error flag.
                 raise BackendError("grok returned invalid JSON") from None
-            index += 1
+            index = pos + 1
             continue
         if isinstance(parsed, dict) and _looks_like_envelope(parsed):
             # The last envelope wins, but never over one that reported an error.

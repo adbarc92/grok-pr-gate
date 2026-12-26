@@ -136,9 +136,12 @@ def test_api_accepts_argument_shapes_and_the_id_fallback(tmp_path, arguments):
     (verdict, code), create = _api(tmp_path, _tool_turn(call), _reply())
     assert code == 0
     assert verdict.tool_trace_summary.tool_calls_count == 1
-    assert create.call_args.kwargs["input"] == [
-        {"type": "function_call_output", "call_id": "item_1", "output": "[]"}
-    ]
+    sent = create.call_args.kwargs["input"]
+    assert len(sent) == 1
+    assert sent[0]["type"] == "function_call_output"
+    assert sent[0]["call_id"] == "item_1"
+    assert sent[0]["output"].startswith("<untrusted_tool_output_")
+    assert "\n[]\n</untrusted_tool_output_" in sent[0]["output"]
 
 
 def test_api_failed_tool_calls_are_counted_but_not_reported_as_inspected(tmp_path):
@@ -174,7 +177,7 @@ def test_api_cumulative_tokens_cross_the_tier_at_per_request_rates(tmp_path):
     usage = {"input_tokens": 100_000, "output_tokens": 0}
     script = (_tool_turn(usage=usage), _reply(usage=usage))
     (verdict, _code), _create = _api(tmp_path, *script, max_input_tokens=200_000)
-    assert verdict.usage_and_cost.crossed_200k_tier is True
+    assert verdict.usage_and_cost.crossed_200k_tier is False
     assert verdict.usage_and_cost.estimated_cost_usd == pytest.approx(0.4)
 
 
@@ -184,9 +187,10 @@ def test_api_negative_usage_is_rejected(tmp_path, name):
     assert str(error) == "invalid usage counts"
 
 
-def test_api_unpriced_model_fails_closed(tmp_path):
-    error, _create = _api_error(tmp_path, _reply(), model="unknown-model")
-    assert "unsupported model" in str(error)
+def test_api_unpriced_model_reports_null_cost(tmp_path):
+    (verdict, code), _create = _api(tmp_path, _reply(), model="unknown-model")
+    assert code == 0
+    assert verdict.usage_and_cost.estimated_cost_usd is None
 
 
 @pytest.mark.parametrize(

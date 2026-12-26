@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "gates": [
+    {
+      "id": "worker-fence.G1",
+      "form": "worker-fence",
+      "guards": ["I1", "I2", "I3"],
+      "check": "uv run --offline python -m pytest -q tests/test_fence.py tests/test_worker.py tests/test_worker_research.py tests/test_v020_hardening.py -k \"fence or worker or tamper\"",
+      "where": ["commit", "ci", "session-stop"],
+      "mode": "shadow",
+      "fixHint": "Restore fail-closed worker exit precedence (2>3>1>0), read-only mutation tampering, and pre/post-check frozen-path snapshot grading in fence.py and worker.py.",
+      "timeoutMs": 90000,
+      "requires": ["pyproject.toml"],
+      "since": "2026-12-24"
+    },
+    {
+      "id": "tool-jail-intake.G1",
+      "form": "tool-jail-intake",
+      "guards": ["I1", "I2", "I3"],
+      "check": "uv run --offline python -m pytest -q tests/test_tools_security.py tests/test_codex_edge_cases.py tests/test_v020_hardening.py",
+      "where": ["commit", "ci", "session-stop"],
+      "mode": "shadow",
+      "fixHint": "Restore separator-bounded canonical path containment, secret denylist, ReDoS guard, and rename-preserving risk-tier intake in tools.py, intake.py, and cli.py.",
+      "timeoutMs": 90000,
+      "requires": ["pyproject.toml"],
+      "since": "2026-12-24"
+    },
+    {
+      "id": "verdict-gate.G1",
+      "form": "verdict-gate",
+      "guards": ["I1", "I2", "I3"],
+      "check": "uv run --offline python -m pytest -q tests/test_verdict_and_exit_codes.py tests/test_responses_loop.py tests/test_cli_backend.py tests/test_action_yml.py tests/test_v020_hardening.py -k \"verdict or exit or floor or prompt_injection or model or action\"",
+      "where": ["commit", "ci", "session-stop"],
+      "mode": "shadow",
+      "fixHint": "Restore fail-closed verdict/exit invariants (0/1/2), monotonic risk-tier floor, nonce-delimited untrusted diff wrapping, and model option-injection validation.",
+      "timeoutMs": 90000,
+      "requires": ["pyproject.toml"],
+      "since": "2026-12-24"
+    }
+  ]
+}
