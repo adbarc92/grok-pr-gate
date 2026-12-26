@@ -11,17 +11,49 @@ import json
 import os
 import re
 import stat
+import subprocess
+import sys
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from grok_pr_gate.intake import ChangedFile, DiffBundle, classify_risk_tier
+from grok_pr_gate.intake import ChangedFile, DiffBundle, _split_lf, classify_risk_tier
 
 MAX_READ_LINES = 200
 MAX_FILE_BYTES = 2 * 1024 * 1024
+MAX_SEARCH_LINE_CHARS = 500
+SEARCH_TIMEOUT_SECONDS = 10.0
 _SKIP_DIRS = frozenset({".git", ".venv", "node_modules"})
 _SEARCH_MATCH_CAP = 100
+_SEARCH_BATCH_CHARS = 4_000_000
+_SECRET_NAME_PREFIXES = ("id_rsa", "id_dsa", "id_ecdsa", "id_ed25519")
+_SECRET_NAME_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
+# ``re`` cannot be interrupted in-process, and the pattern is untrusted. The match
+# runs in a child that can be killed. It sees text only, never paths, and uses only
+# the standard library in isolated mode so the reviewed repo cannot shadow a module.
+_SEARCH_SCRIPT = """
+import json, re, sys
+
+job = json.loads(sys.stdin.buffer.read())
+regex = re.compile(job["pattern"])
+limit = job["limit"]
+hits = []
+for index, text in enumerate(job["texts"]):
+    lines = text.split("\\n")
+    if not lines[-1]:
+        lines.pop()
+    for number, line in enumerate(lines, 1):
+        found = regex.search(line)
+        if found:
+            hits.append([index, number, found.start()])
+            if len(hits) >= limit:
+                break
+    if len(hits) >= limit:
+        break
+sys.stdout.write(json.dumps(hits))
+"""
 
 
 class ToolError(Exception):
@@ -52,7 +84,7 @@ def path_is_inside(root: Path, candidate: Path) -> bool:
     try:
         root_real = os.path.normpath(str(root.resolve()))
         cand_real = os.path.normpath(str(candidate.resolve()))
-    except OSError:
+    except (OSError, RuntimeError):  # RuntimeError: symlink loop
         return False
     root_cmp = os.path.normcase(root_real)
     cand_cmp = os.path.normcase(cand_real)
@@ -62,7 +94,7 @@ def path_is_inside(root: Path, candidate: Path) -> bool:
 
 
 def is_secret_relpath(rel_posix: str) -> bool:
-    """Deny ``.env`` (except ``.env.example``), keys, ``id_rsa*``, and ``.git``."""
+    """Deny ``.env`` (except ``.env.example``), key files, SSH ``id_*`` keys, and ``.git``."""
     parts = [part for part in rel_posix.replace("\\", "/").split("/") if part not in ("", ".")]
     if not parts:
         return False
@@ -73,11 +105,12 @@ def is_secret_relpath(rel_posix: str) -> bool:
         return True
     if name.startswith(".env.") and name != ".env.example":
         return True
-    if name.endswith(".pem") or name.endswith(".key"):
-        return True
-    if name.startswith("id_rsa"):
-        return True
-    return False
+    return name.endswith(_SECRET_NAME_SUFFIXES) or name.startswith(_SECRET_NAME_PREFIXES)
+
+
+def is_secret_change(changed: ChangedFile) -> bool:
+    """True when any path of the change is secret, including a rename or copy source."""
+    return any(is_secret_relpath(path) for path in changed.paths)
 
 
 def tool_schemas_responses_api() -> list[dict[str, Any]]:
@@ -137,33 +170,41 @@ class RepoToolJail:
     def list_changed_files(self) -> list[dict[str, Any]]:
         listed: list[dict[str, Any]] = []
         for changed in self.diff_bundle.files:
-            tier = classify_risk_tier([changed.path])
-            secret = is_secret_relpath(changed.path)
-            listed.append(
-                {
-                    "path": changed.path,
-                    "status": changed.status,
-                    "additions": changed.additions,
-                    "deletions": changed.deletions,
-                    "risk_tier": tier,
-                    "sensitive": secret or tier != "standard",
-                }
-            )
+            tier = classify_risk_tier(list(changed.paths))
+            entry: dict[str, Any] = {
+                "path": changed.path,
+                "status": changed.status,
+                "additions": changed.additions,
+                "deletions": changed.deletions,
+                "risk_tier": tier,
+                "sensitive": is_secret_change(changed) or tier != "standard",
+            }
+            if changed.related_paths:
+                entry["related_paths"] = list(changed.related_paths)
+            listed.append(entry)
         return listed
 
     def get_diff_hunk(self, path: str, max_lines: int = 250) -> str:
         _require_int(max_lines, "max_lines")
         if max_lines < 1:
             raise ToolError("max_lines must be >= 1")
-        rel = _user_relpath(path)
-        if is_secret_relpath(rel):
-            raise ToolPathError("secret file denied")
-        match = _find_changed(self.diff_bundle.files, rel)
-        if match is None:
+        # This never touches the filesystem, so a listed path is accepted verbatim even
+        # if it has characters the path jail rejects. Otherwise it could not be reviewed.
+        found = [item for item in self.diff_bundle.files if item.path == path]
+        if not found:
+            rel = _user_relpath(path)
+            if is_secret_relpath(rel):
+                raise ToolPathError("secret file denied")
+            found = _find_changed(self.diff_bundle.files, rel)
+        if not found:
             raise ToolError("path is not in the diff")
-        lines = match.hunk_text.splitlines()
+        if any(is_secret_change(item) for item in found):
+            raise ToolPathError("secret file denied")
+        # Git emits two entries for one path when its type changes. Return them all.
+        hunk_text = "".join(item.hunk_text for item in found)
+        lines = _split_lf(hunk_text)
         if len(lines) <= max_lines:
-            return match.hunk_text
+            return hunk_text
         kept = "\n".join(lines[:max_lines])
         omitted = len(lines) - max_lines
         return f"{kept}\n... [truncated: {omitted} lines omitted]\n"
@@ -179,7 +220,9 @@ class RepoToolJail:
             end_line = start_line + MAX_READ_LINES - 1
         resolved = self._resolve_readable(path)
         text = _decode_text(_read_capped(resolved))
-        lines = text.splitlines()
+        # str.splitlines also breaks on form feeds and U+2028, which shifts every line
+        # number after them away from the numbering git uses.
+        lines = _split_lf(text)
         selected = lines[start_line - 1 : end_line]
         return "\n".join(f"{start_line + offset}|{line}" for offset, line in enumerate(selected))
 
@@ -201,11 +244,27 @@ class RepoToolJail:
             raise ToolError("glob must be a string")
         regex = _compile_pattern(pattern)
         matches: list[dict[str, Any]] = []
+        remaining = SEARCH_TIMEOUT_SECONDS
+        for batch in self._search_batches(glob):
+            started = time.monotonic()
+            texts = [text for _rel, text in batch]
+            hits = _run_search(regex.pattern, texts, limit - len(matches), remaining)
+            remaining -= time.monotonic() - started
+            for index, number, column in hits:
+                rel, text = batch[index]
+                line = _split_lf(text)[number - 1]
+                matches.append({"path": rel, "line": number, "text": _snippet(line, column)})
+            if len(matches) >= limit:
+                break
+        return matches
+
+    def _search_batches(self, glob: str | None) -> Iterator[list[tuple[str, str]]]:
+        """Yield ``(relative path, text)`` groups of readable, non-secret files."""
+        batch: list[tuple[str, str]] = []
+        size = 0
         for dirpath, dirnames, filenames in os.walk(self._root, followlinks=False):
             dirnames[:] = [name for name in dirnames if name.casefold() not in _SKIP_DIRS]
             for filename in filenames:
-                if len(matches) >= limit:
-                    return matches
                 file_path = Path(dirpath) / filename
                 rel = self._search_rel(file_path)
                 if rel is None:
@@ -218,12 +277,14 @@ class RepoToolJail:
                 text = _try_read_text(target)
                 if text is None:
                     continue
-                for line_number, line in enumerate(text.splitlines(), start=1):
-                    if regex.search(line):
-                        matches.append({"path": rel, "line": line_number, "text": line})
-                        if len(matches) >= limit:
-                            return matches
-        return matches
+                batch.append((rel, text))
+                size += len(text)
+                if size >= _SEARCH_BATCH_CHARS:
+                    yield batch
+                    batch = []
+                    size = 0
+        if batch:
+            yield batch
 
     def execute_tool(self, name: str, arguments_json: str) -> ToolExecutionRecord:
         """Dispatch one tool call. Errors are caught and scrubbed of host paths."""
@@ -307,7 +368,7 @@ class RepoToolJail:
             return None
         try:
             resolved = file_path.resolve()
-        except OSError:
+        except (OSError, RuntimeError):
             return None
         if not path_is_inside(self._root, resolved):
             return None
@@ -406,11 +467,8 @@ def _relative_posix(root: Path, resolved: Path) -> str:
     return sliced.replace("\\", "/")
 
 
-def _find_changed(files: tuple[ChangedFile, ...], rel: str) -> ChangedFile | None:
-    for changed in files:
-        if changed.path.replace("\\", "/") == rel:
-            return changed
-    return None
+def _find_changed(files: tuple[ChangedFile, ...], rel: str) -> list[ChangedFile]:
+    return [changed for changed in files if changed.path.replace("\\", "/") == rel]
 
 
 def _read_capped(path: Path) -> bytes:
@@ -441,7 +499,7 @@ def _try_read_text(path: Path) -> str | None:
 
 def _decode_text(data: bytes) -> str:
     try:
-        return data.decode("utf-8")
+        return data.decode("utf-8").replace("\r\n", "\n")
     except UnicodeDecodeError as exc:
         raise ToolPathError("undecodable file rejected") from exc
 
@@ -458,8 +516,50 @@ def _assert_regular_file(path: Path) -> None:
 def _compile_pattern(pattern: str) -> re.Pattern[str]:
     try:
         return re.compile(pattern)
-    except re.error:
+    except (re.error, OverflowError, RecursionError):
         return re.compile(re.escape(pattern))
+
+
+def _run_search(
+    pattern: str, texts: list[str], limit: int, timeout: float
+) -> list[tuple[int, int, int]]:
+    """Match ``pattern`` in a killable child. Return ``(text, line, column)`` hits.
+
+    A slow or broken search raises ``ToolError``. An empty result would read as
+    proof that nothing matched.
+    """
+    # Prefer the base interpreter: a venv launcher adds a process that a kill can miss.
+    executable = getattr(sys, "_base_executable", None) or sys.executable
+    if not executable:
+        raise ToolError("search is unavailable")
+    if timeout <= 0:
+        raise ToolError("search timed out; use a simpler pattern or a glob")
+    job = json.dumps({"pattern": pattern, "texts": texts, "limit": limit})
+    try:
+        completed = subprocess.run(
+            [executable, "-I", "-S", "-c", _SEARCH_SCRIPT],
+            input=job.encode("ascii"),
+            capture_output=True,
+            shell=False,
+            check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        raise ToolError("search timed out; use a simpler pattern or a glob") from None
+    except OSError:
+        raise ToolError("search is unavailable") from None
+    if completed.returncode != 0:
+        raise ToolError("search failed")
+    return [(index, number, column) for index, number, column in json.loads(completed.stdout)]
+
+
+def _snippet(line: str, column: int) -> str:
+    """Return ``line``, or a marked window around the match when it is very long."""
+    if len(line) <= MAX_SEARCH_LINE_CHARS:
+        return line
+    begin = max(0, min(column - 80, len(line) - MAX_SEARCH_LINE_CHARS))
+    window = line[begin : begin + MAX_SEARCH_LINE_CHARS]
+    return f"{window}... [line truncated: {len(line)} chars]"
 
 
 def _glob_matches(rel: str, pattern: str) -> bool:

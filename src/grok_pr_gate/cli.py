@@ -18,7 +18,7 @@ from grok_pr_gate.intake import (
     load_diff_from_gh_pr,
     load_diff_from_git,
 )
-from grok_pr_gate.render import render_json, render_markdown, render_rich
+from grok_pr_gate.render import render_json, render_markdown, render_rich, write_stdout
 from grok_pr_gate.schema import EXIT_ERROR, ReviewVerdict, enforce_verdict_invariants
 from grok_pr_gate.tools import is_secret_relpath
 
@@ -140,7 +140,8 @@ def _run_backend(
     spec: str | None,
 ) -> tuple[ReviewVerdict, int]:
     backend = _select_backend(args.backend)
-    model = args.model or os.getenv("GROK_MODEL", "grok-4.7")
+    # CI often exports unset inputs as empty strings. Treat those as unset.
+    model = args.model or os.getenv("GROK_MODEL", "").strip() or "grok-4.7"
     if backend == "api":
         return review_with_api(
             bundle,
@@ -149,7 +150,7 @@ def _run_backend(
             spec_text=spec,
             max_turns=args.max_turns,
             max_input_tokens=args.max_input_tokens,
-            base_url=os.getenv("XAI_BASE_URL", DEFAULT_BASE_URL),
+            base_url=os.getenv("XAI_BASE_URL", "").strip() or DEFAULT_BASE_URL,
         )
     return review_with_cli(
         bundle,
@@ -187,10 +188,12 @@ def _read_spec(repo_root: Path, spec: Path) -> str:
     path = spec if spec.is_absolute() else repo_root / spec
     if not path.is_file():
         raise BackendError("spec file not found")
+    # Judge the link target, not the link name, even when it is outside the repo.
+    resolved = path.resolve()
     try:
-        rel = path.resolve().relative_to(repo_root.resolve()).as_posix()
+        rel = resolved.relative_to(repo_root.resolve()).as_posix()
     except ValueError:
-        rel = path.name
+        rel = resolved.as_posix()
     if is_secret_relpath(rel) or path.name.casefold() == ".env":
         raise BackendError("spec path is a secret file")
     try:
@@ -231,12 +234,12 @@ def _emit(verdict: ReviewVerdict, output_format: str, out_path: Path | None) -> 
             out_path.write_text(payload, encoding="utf-8")
         except OSError:
             raise BackendError("cannot write output file") from None
-    sys.stdout.write(payload)
+    write_stdout(payload, is_json=output_format == "json")
 
 
 def _safe_error(exc: BaseException) -> str:
     text = str(exc) or exc.__class__.__name__
-    env_key = os.environ.get("XAI_API_KEY", "")
+    env_key = os.environ.get("XAI_API_KEY", "").strip()
     if env_key and len(env_key) >= 8:
         text = text.replace(env_key, "[redacted]")
     text = re.sub(_KEY_RE_SOURCE, "[redacted]", text)

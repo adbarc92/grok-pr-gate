@@ -8,7 +8,7 @@ options.
 import os
 import re
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from grok_pr_gate.schema import RiskTier, risk_rank
@@ -55,7 +55,27 @@ _SECURITY_MARKERS = (
     ".env",
 )
 _TOKEN_SPLIT = re.compile(r"[^a-z0-9]+")
-_HUNK_HEADER = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+# Digit runs are bounded: int() rejects very long ones with a bare ValueError.
+_HUNK_HEADER = re.compile(
+    r"@@ -\d{1,10}(?:,(\d{1,10}))? \+\d{1,10}(?:,(\d{1,10}))? @@", re.ASCII
+)
+_GIT_HEADER = "diff --git "
+# Merge-conflict ("combined") diffs carry one path and one prefix column per parent.
+_COMBINED_HEADERS = ("diff --cc ", "diff --combined ")
+_FILE_HEADERS = (_GIT_HEADER, *_COMBINED_HEADERS)
+_BINARY_PREFIX = "Binary files "
+_BINARY_SUFFIX = " differ"
+_C_ESCAPES = {
+    "a": "\a",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "\\": "\\",
+    '"': '"',
+}
 
 
 class DiffLoadError(RuntimeError):
@@ -73,6 +93,13 @@ class ChangedFile:
     additions: int
     deletions: int
     hunk_text: str
+    # Every other path the headers name: a rename or copy source, or a conflicting header.
+    related_paths: tuple[str, ...] = field(default=(), compare=False)
+
+    @property
+    def paths(self) -> tuple[str, ...]:
+        """All paths this change touches. Risk and secret checks must use these."""
+        return (self.path, *self.related_paths)
 
 
 @dataclass(frozen=True)
@@ -119,15 +146,24 @@ def classify_risk_tier(paths: list[str]) -> RiskTier:
 
 
 def parse_unified_diff(diff_text: str) -> DiffBundle:
-    """Parse a unified diff into changed files and a floor risk tier."""
-    text = diff_text.replace("\r\n", "\n").replace("\r", "\n")
+    """Parse a unified diff into changed files and a floor risk tier.
+
+    The floor covers rename and copy sources too, so moving a gate file away
+    cannot lower it. Hunks that do not match their declared line counts raise
+    ``DiffParseError``: a lying count could otherwise swallow the next file.
+    """
+    text = diff_text.replace("\r\n", "\n")
+    if "\n" not in text:
+        text = text.replace("\r", "\n")
+    # Otherwise a lone CR is file content. Splitting on it would let one source
+    # line forge a ``diff --git`` header.
     if text.strip() == "":
         return DiffBundle(files=(), floor_risk_tier="standard")
     chunks = _split_chunks(text)
     if not chunks:
         raise DiffParseError("text is not a unified diff")
     files = tuple(_parse_chunk(chunk) for chunk in chunks)
-    tier = classify_risk_tier([item.path for item in files])
+    tier = classify_risk_tier([path for item in files for path in item.paths])
     return DiffBundle(files=files, floor_risk_tier=tier)
 
 
@@ -139,7 +175,8 @@ def load_diff_from_file(diff_path: Path) -> DiffBundle:
         raise DiffLoadError(f"cannot read diff file: {exc.strerror or 'os error'}") from exc
     if b"\x00" in data:
         raise DiffLoadError("diff file looks binary")
-    return parse_unified_diff(data.decode("utf-8-sig"))
+    # Hunks quote source bytes, which need not be UTF-8. Match the git/gh loaders.
+    return parse_unified_diff(data.decode("utf-8-sig", errors="replace"))
 
 
 def load_diff_from_git(
@@ -164,10 +201,18 @@ def load_diff_from_git(
         "core.quotepath=false",
         "-c",
         "diff.external=",
+        "-c",
+        "diff.relative=false",
         "diff",
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
+        # Pin the format: user config (noprefix, mnemonicPrefix, submodule=log) and
+        # a repository's .gitmodules (ignore=all) can otherwise reshape or hide files.
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--submodule=short",
+        "--ignore-submodules=untracked",
     ]
     if staged:
         cmd.append("--cached")
@@ -237,60 +282,98 @@ def _split_lf(text: str, *, keepends: bool = False) -> list[str]:
     return lines
 
 
+class _HunkTracker:
+    """Count down the old and new lines the current hunk header declared."""
+
+    def __init__(self) -> None:
+        self.old_left = 0
+        self.new_left = 0
+
+    @property
+    def active(self) -> bool:
+        return self.old_left > 0 or self.new_left > 0
+
+    def open(self, line: str) -> None:
+        match = _HUNK_HEADER.match(line)
+        if match is None:
+            raise DiffParseError("malformed hunk header")
+        self.old_left = 1 if match.group(1) is None else int(match.group(1))
+        self.new_left = 1 if match.group(2) is None else int(match.group(2))
+
+    def consume(self, line: str) -> None:
+        marker = line[:1]
+        if marker == "-":
+            self.old_left -= 1
+        elif marker == "+":
+            self.new_left -= 1
+        elif marker in ("", "\n", " "):
+            # Some tools strip the trailing space from a blank context line.
+            self.old_left -= 1
+            self.new_left -= 1
+        elif marker != "\\":
+            raise DiffParseError("hunk is shorter than its header declares")
+        if self.old_left < 0 or self.new_left < 0:
+            raise DiffParseError("hunk does not match its header")
+
+
 def _split_chunks(text: str) -> list[str]:
-    lines = _split_lf(text, keepends=True)
-    if any(line.startswith("diff --git ") for line in lines):
-        chunks: list[list[str]] = []
-        current: list[str] = []
-        for line in lines:
-            if line.startswith("diff --git ") and current:
-                chunks.append(current)
-                current = [line]
-            else:
-                current.append(line)
-        if current:
-            chunks.append(current)
-        return ["".join(chunk) for chunk in chunks if "".join(chunk).startswith("diff --git ")]
-    if any(line.startswith("--- ") for line in lines):
-        return _split_plain_chunks(lines)
-    return []
+    """Split a diff into one chunk per file.
 
-
-def _split_plain_chunks(lines: list[str]) -> list[str]:
-    """Split a diff without ``diff --git`` lines at each ``---`` file header.
-
-    Hunk line counts are honored, so a removed ``-- x`` line (``--- x``) inside a
-    hunk is not mistaken for the next file's header.
+    Git, combined, and plain ``---``/``+++`` headers are all recognized in the
+    same input, so no file can hide in another file's chunk. Hunk line counts are
+    honored, so a removed ``-- x`` line (``--- x``) is not taken for a header.
     """
+    lines = _split_lf(text, keepends=True)
+    plain_only = not any(line.startswith(_FILE_HEADERS) for line in lines)
     chunks: list[list[str]] = []
-    current: list[str] = []
-    header_seen = False
-    old_left = new_left = 0
-    for line in lines:
-        if old_left > 0 or new_left > 0:
-            current.append(line)
-            if line.startswith("-"):
-                old_left -= 1
-            elif line.startswith("+"):
-                new_left -= 1
-            elif not line.startswith("\\"):
-                old_left -= 1
-                new_left -= 1
+    hunk = _HunkTracker()
+    combined = False
+    named = False  # the current chunk already has its ---/+++ pair or a hunk
+    for index, line in enumerate(lines):
+        if hunk.active:
+            hunk.consume(line)
+            chunks[-1].append(line)
             continue
-        if line.startswith("@@"):
-            match = _HUNK_HEADER.match(line)
-            if match:
-                old_left = int(match.group(1)) if match.group(1) is not None else 1
-                new_left = int(match.group(2)) if match.group(2) is not None else 1
-        elif line.startswith("--- "):
-            if header_seen and current:
-                chunks.append(current)
-                current = []
-            header_seen = True
-        current.append(line)
-    if current:
-        chunks.append(current)
+        if line.startswith(_FILE_HEADERS):
+            chunks.append([line])
+            combined = line.startswith(_COMBINED_HEADERS)
+            named = False
+            continue
+        if line.startswith("* Unmerged path "):
+            raise DiffParseError("diff contains an unmerged path")
+        if plain_only and line.startswith("Only in "):
+            raise DiffParseError("diff omits the content of an unpaired file")
+        if plain_only and _is_binary_line(line):
+            chunks.append([line])
+            named = True
+            continue
+        if not combined and _is_plain_header(lines, index):
+            if not chunks or named:
+                chunks.append([])
+            named = True
+        elif line.startswith("@@") and chunks:
+            if not combined:
+                hunk.open(line)
+                named = True
+            elif not line.startswith("@@@"):
+                raise DiffParseError("malformed combined diff")
+        if chunks:  # anything before the first header is preamble
+            chunks[-1].append(line)
+    if hunk.active:
+        raise DiffParseError("hunk is shorter than its header declares")
     return ["".join(chunk) for chunk in chunks]
+
+
+def _is_plain_header(lines: list[str], index: int) -> bool:
+    return (
+        lines[index].startswith("--- ")
+        and index + 1 < len(lines)
+        and lines[index + 1].startswith("+++ ")
+    )
+
+
+def _is_binary_line(line: str) -> bool:
+    return line.startswith(_BINARY_PREFIX) and line.rstrip("\n").endswith(_BINARY_SUFFIX)
 
 
 def _parse_chunk(chunk: str) -> ChangedFile:
@@ -302,10 +385,19 @@ def _parse_chunk(chunk: str) -> ChangedFile:
     added = False
     deleted = False
     renamed = False
+    named: list[str | None] = []
     header_lines = lines
-    if lines and lines[0].startswith("diff --git "):
+    combined = lines[0].startswith(_COMBINED_HEADERS)
+    if lines[0].startswith(_GIT_HEADER):
         old_path, new_path = _parse_git_header_paths(lines[0])
         header_lines = lines[1:]
+    elif combined:
+        old_path = new_path = _parse_metadata_path(lines[0].split(" ", 2)[2])
+        header_lines = lines[1:]
+    elif _is_binary_line(lines[0]):
+        old_path, new_path = _parse_binary_line(lines[0])
+        header_lines = lines[1:]
+    named += [old_path, new_path]
     for line in header_lines:
         if line.startswith("@@"):
             break
@@ -315,15 +407,22 @@ def _parse_chunk(chunk: str) -> ChangedFile:
             deleted = True
         elif line.startswith("rename from "):
             renamed = True
+            named.append(_parse_metadata_path(line[len("rename from ") :]))
         elif line.startswith("rename to "):
             renamed = True
             renamed_to = _parse_metadata_path(line[len("rename to ") :])
+            named.append(renamed_to)
+        elif line.startswith("copy from "):
+            named.append(_parse_metadata_path(line[len("copy from ") :]))
         elif line.startswith("copy to "):
-            copied_to = line[len("copy to ") :]
+            copied_to = _parse_metadata_path(line[len("copy to ") :])
+            named.append(copied_to)
         elif line.startswith("--- "):
             old_path = _parse_minus_plus_path(line)
+            named.append(old_path)
         elif line.startswith("+++ "):
             new_path = _parse_minus_plus_path(line)
+            named.append(new_path)
     path, status = _status_and_path(
         old_path=old_path,
         new_path=new_path,
@@ -333,13 +432,17 @@ def _parse_chunk(chunk: str) -> ChangedFile:
         deleted=deleted,
         renamed=renamed,
     )
-    additions, deletions = _count_hunk_lines(lines)
+    if not path:
+        raise DiffParseError("changed file is missing a path")
+    additions, deletions = _count_combined_lines(lines) if combined else _count_hunk_lines(lines)
+    related = dict.fromkeys(name for name in named if name and name not in ("/dev/null", path))
     return ChangedFile(
         path=path,
         status=status,
         additions=additions,
         deletions=deletions,
         hunk_text=chunk if chunk.endswith("\n") else chunk + "\n",
+        related_paths=tuple(related),
     )
 
 
@@ -379,23 +482,45 @@ def _status_and_path(
 def _count_hunk_lines(lines: list[str]) -> tuple[int, int]:
     additions = 0
     deletions = 0
-    in_hunk = False
+    hunk = _HunkTracker()
     for line in lines:
-        if line.startswith("@@"):
-            in_hunk = True
-            continue
-        if not in_hunk:
-            continue
-        if line.startswith("+"):
-            additions += 1
-        elif line.startswith("-"):
-            deletions += 1
+        if hunk.active:
+            hunk.consume(line)
+            if line.startswith("+"):
+                additions += 1
+            elif line.startswith("-"):
+                deletions += 1
+        elif line.startswith("@@"):
+            hunk.open(line)
     return additions, deletions
 
 
+def _count_combined_lines(lines: list[str]) -> tuple[int, int]:
+    additions = 0
+    deletions = 0
+    parents = 0
+    for line in lines:
+        if line.startswith("@@@"):
+            parents = len(line) - len(line.lstrip("@")) - 1
+            continue
+        prefix = line[:parents]
+        if "-" in prefix:
+            deletions += 1
+        elif "+" in prefix:
+            additions += 1
+    return additions, deletions
+
+
+def _parse_binary_line(line: str) -> tuple[str, str]:
+    body = line[len(_BINARY_PREFIX) : -len(_BINARY_SUFFIX)]
+    left, separator, right = body.partition(" and ")
+    if not separator or " and " in right:
+        raise DiffParseError("ambiguous binary file line")
+    return _strip_ab_prefix(left), _strip_ab_prefix(right)
+
+
 def _parse_git_header_paths(line: str) -> tuple[str, str]:
-    rest = line[len("diff --git ") :].strip()
-    left, right = _split_two_tokens(rest)
+    left, right = _split_two_tokens(line[len(_GIT_HEADER) :])
     return _strip_ab_prefix(left), _strip_ab_prefix(right)
 
 
@@ -421,6 +546,12 @@ def _split_two_tokens(rest: str) -> tuple[str, str]:
             right, end = "", -1
         if end == len(rest):
             return rest[:quote], right
+    # Without a rename both names are equal, which is the only unambiguous reading
+    # when the path itself contains " b/".
+    middle = len(rest) // 2
+    left, right = rest[:middle], rest[middle + 1 :]
+    if rest[middle] == " " and right.startswith("b/") and left[2:] == right[2:]:
+        return left, right
     marker = " b/"
     index = rest.find(marker)
     if index == -1 or not rest.startswith("a/"):
@@ -443,11 +574,14 @@ def _read_quoted(text: str, start: int) -> tuple[str, int]:
 
 
 def _parse_minus_plus_path(line: str) -> str:
-    rest = line[4:].strip()
+    rest = line[4:]
     if rest.startswith('"'):
         quoted, _index = _read_quoted(rest, 0)
-        rest = _decode_git_quoted(quoted)
-    return _strip_ab_prefix(rest)
+        return _strip_ab_prefix(_decode_git_quoted(quoted))
+    # A tab ends the name: git adds one after a path with spaces, and GNU diff puts
+    # a timestamp after it. Git quotes any path that contains a real tab.
+    name, tab, _timestamp = rest.partition("\t")
+    return _strip_ab_prefix(name if tab else name.strip())
 
 
 def _parse_metadata_path(value: str) -> str:
@@ -477,9 +611,8 @@ def _decode_git_quoted(token: str) -> str:
     while index < len(token):
         if token[index] == "\\" and index + 1 < len(token):
             nxt = token[index + 1]
-            mapping = {"n": "\n", "t": "\t", "\\": "\\", '"': '"'}
-            if nxt in mapping:
-                out += mapping[nxt].encode("utf-8")
+            if nxt in _C_ESCAPES:
+                out += _C_ESCAPES[nxt].encode("utf-8")
                 index += 2
                 continue
             octal = token[index + 1 : index + 4]
@@ -517,9 +650,6 @@ def _run(cmd: list[str], *, cwd: Path) -> str:
             cmd,
             cwd=str(cwd),
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             shell=False,
             check=False,
             env=_command_env(),
@@ -527,9 +657,16 @@ def _run(cmd: list[str], *, cwd: Path) -> str:
     except OSError as exc:
         raise DiffLoadError(f"cannot run {cmd[0]}: {exc.strerror or 'os error'}") from exc
     if completed.returncode != 0:
-        detail = (completed.stderr or completed.stdout or "").strip()
+        detail = (_output_text(completed.stderr) or _output_text(completed.stdout)).strip()
         raise DiffLoadError(f"{cmd[0]} exited {completed.returncode}: {detail}")
-    return completed.stdout
+    return _output_text(completed.stdout)
+
+
+def _output_text(value: bytes | str | None) -> str:
+    # Bytes are decoded here because text mode turns a lone CR in source into a newline.
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value or ""
 
 
 def _command_env() -> dict[str, str]:
