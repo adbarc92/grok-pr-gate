@@ -33,7 +33,7 @@ from grok_pr_gate.schema import (
 from grok_pr_gate.tools import (
     RepoToolJail,
     ToolExecutionRecord,
-    is_secret_relpath,
+    is_secret_change,
     tool_schemas_responses_api,
 )
 
@@ -45,7 +45,8 @@ _KEY_RE = re.compile(
     r"(?:xai-[A-Za-z0-9_\-]{6,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}"
     r"|sk-(?:ant-|proj-)?[A-Za-z0-9_\-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16})"
 )
-_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+# No \s* before the lazy group: the two overlap, which is quadratic on an unclosed fence.
+_FENCE_RE = re.compile(r"```(?:json)?([\s\S]*?)```", re.IGNORECASE)
 
 SYSTEM_PROMPT = (
     "You are a fail-closed code reviewer for a merge gate. "
@@ -158,9 +159,9 @@ def build_review_prompt(
     if not diff_bundle.files:
         lines.append("- (no file changes)")
     for changed in diff_bundle.files:
-        safe_path = changed.path.replace("\r", " ").replace("\n", " ")
         lines.append(
-            f"- {safe_path} ({changed.status}, +{changed.additions} -{changed.deletions})"
+            f"- {_display_path(changed.path)} "
+            f"({changed.status}, +{changed.additions} -{changed.deletions})"
         )
     diff_len = _diff_text_length(diff_bundle)
     inline_diff = channel != "api" or diff_len <= _API_INLINE_DIFF_LIMIT
@@ -235,12 +236,22 @@ def _diff_text(diff_bundle: DiffBundle) -> str:
     return "\n".join(public_hunk(changed).rstrip("\n") for changed in diff_bundle.files)
 
 
+def _display_path(path: str) -> str:
+    """Escape control characters so a file name cannot add lines to the prompt."""
+    return "".join(
+        char if char.isprintable() else char.encode("unicode_escape").decode("ascii")
+        for char in path
+    )
+
+
 def public_hunk(changed: ChangedFile) -> str:
-    """Unified diff safe to send to a model. Secret paths lose their hunk body."""
-    if is_secret_relpath(changed.path) or (
-        bool(changed.previous_path) and is_secret_relpath(changed.previous_path)
-    ):
-        path = changed.path
+    """Unified diff safe to send to a model. Secret paths lose their hunk body.
+
+    A rename or copy out of a secret path is redacted too: its hunk still quotes
+    the secret content.
+    """
+    if is_secret_change(changed):
+        path = _display_path(changed.path)
         return (
             f"diff --git a/{path} b/{path}\n"
             f"--- a/{path}\n"
@@ -374,9 +385,19 @@ def _parse_verdict_text(text: str) -> ReviewVerdict:
         if len(blocks) == 1:
             raw = blocks[0].strip()
     try:
+        # Pydantic keeps the last duplicate key, so a second "blocking_findings": []
+        # would silently erase the first.
+        json.loads(raw, object_pairs_hook=_reject_duplicate_keys, strict=False)
         return ReviewVerdict.model_validate_json(raw)
     except Exception:
         raise BackendError("verdict JSON did not match the schema") from None
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    parsed = dict(pairs)
+    if len(parsed) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return parsed
 
 
 def _verdict_text_format() -> dict[str, Any]:
@@ -489,7 +510,7 @@ def _json_value(text: str) -> Any:
         return None
     try:
         return json.loads(text)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return None
 
 

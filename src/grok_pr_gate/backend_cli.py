@@ -9,6 +9,7 @@ returns JSON and does not wait for approval.
 """
 
 import json
+import math
 import os
 import re
 import shutil
@@ -33,6 +34,7 @@ from grok_pr_gate.schema import (
 )
 
 DEFAULT_TIMEOUT_SECONDS = 180
+_OBJECT_START = re.compile(r'\{\s*"')
 _HOOK_ENV = {
     "GROK_CLAUDE_HOOKS_ENABLED": "false",
     "GROK_CLAUDE_MCPS_ENABLED": "false",
@@ -132,7 +134,7 @@ def review_with_cli(
             raise BackendError(f"grok exited {completed.returncode}")
 
         envelope = _load_envelope(completed.stdout or "")
-        if envelope.get("is_error") is True:
+        if _reports_error(envelope):
             raise BackendError("grok reported an error")
         verdict = _verdict_from_envelope(envelope)
         verdict.usage_and_cost = _usage_from_envelope(envelope, model)
@@ -165,6 +167,9 @@ def _verdict_from_envelope(envelope: dict[str, Any]) -> ReviewVerdict:
             return ReviewVerdict.model_validate(structured)
         except Exception:
             raise BackendError("verdict JSON did not match the schema") from None
+    if structured is not None:
+        # A text fallback must not mask an invalid structured verdict of any type.
+        raise BackendError("verdict JSON did not match the schema")
     text = envelope.get("result")
     if not isinstance(text, str) or not text.strip():
         alt = envelope.get("text")
@@ -194,12 +199,7 @@ def _usage_from_envelope(envelope: dict[str, Any], model: str) -> UsageAndCost:
         total_tokens is not None and total_tokens == raw_input + cached + outgoing
     ) or cached > raw_input:
         incoming = raw_input + cached
-    raw_cost = envelope.get("total_cost_usd")
-    cost: float | None
-    if isinstance(raw_cost, bool) or not isinstance(raw_cost, int | float):
-        cost = None
-    else:
-        cost = float(raw_cost)
+    cost = _finite_cost(envelope.get("total_cost_usd"))
     crossed = incoming >= 200_000
     if model == SUPPORTED_MODEL:
         try:
@@ -225,9 +225,10 @@ def _load_envelope(stdout: str) -> dict[str, Any]:
     text = stdout.strip()
     if not text:
         raise BackendError("grok returned invalid JSON")
+    # ValueError covers integers past the digit limit, RecursionError deep nesting.
     try:
         data = json.loads(text)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         data = _extract_json_object(text)
     if not isinstance(data, dict):
         raise BackendError("grok returned invalid JSON")
@@ -245,18 +246,25 @@ def _extract_json_object(text: str) -> dict[str, Any]:
             break
         # Valid JSON objects begin with a quoted key or immediate '}' after optional whitespace.
         look = pos + 1
-        while look < length and text[look] in " \t\r\n":
+        # isspace matches the \s in _OBJECT_START, so no candidate object is skipped here.
+        while look < length and text[look].isspace():
             look += 1
         if look >= length or text[look] not in '"}':
             index = pos + 1
             continue
         try:
             parsed, end = decoder.raw_decode(text, pos)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
+            if _OBJECT_START.match(text, pos):
+                # A truncated or corrupt object. Scanning on would accept an object
+                # nested inside it as the envelope and lose its is_error flag.
+                raise BackendError("grok returned invalid JSON") from None
             index = pos + 1
             continue
         if isinstance(parsed, dict) and _looks_like_envelope(parsed):
-            found = parsed
+            # The last envelope wins, but never over one that reported an error.
+            if found is None or not _reports_error(found):
+                found = parsed
         # Resume after the decoded value so nested objects cannot stand in for it.
         index = end
     if found is None:
@@ -270,27 +278,36 @@ def _looks_like_envelope(parsed: dict[str, Any]) -> bool:
     )
 
 
+def _reports_error(envelope: dict[str, Any]) -> bool:
+    """Only an absent, null, or false ``is_error`` counts as success.
+
+    Identity, not equality: ``0 == False``, so a malformed numeric flag would pass.
+    """
+    flag = envelope.get("is_error")
+    return not (flag is None or flag is False)
+
+
+def _finite_cost(value: Any) -> float | None:
+    """Return a usable reported cost. ``json`` accepts NaN, Infinity, and huge ints."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    try:
+        cost = float(value)
+    except OverflowError:
+        return None
+    return cost if math.isfinite(cost) and cost >= 0 else None
+
+
 def _optional_int(mapping: dict[str, Any], *names: str) -> int | None:
     for name in names:
-        if name not in mapping:
-            continue
-        value = mapping[name]
+        value = mapping.get(name)
         if isinstance(value, bool) or not isinstance(value, int | float):
             continue
-        if value < 0:
+        if value < 0 or (isinstance(value, float) and not math.isfinite(value)):
             raise BackendError("invalid usage counts")
         return int(value)
     return None
 
 
 def _int_field(mapping: dict[str, Any], *names: str) -> int:
-    for name in names:
-        value = mapping.get(name)
-        if isinstance(value, bool) or not isinstance(value, int | float):
-            continue
-        if value < 0:
-            raise BackendError("invalid usage counts")
-        return int(value)
-    return 0
-
-
+    return _optional_int(mapping, *names) or 0
