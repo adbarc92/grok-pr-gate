@@ -328,7 +328,8 @@ def _split_chunks(text: str) -> list[str]:
     chunks: list[list[str]] = []
     hunk = _HunkTracker()
     combined = False
-    named = False  # the current chunk already has its ---/+++ pair or a hunk
+    section = ""  # the git or combined header of the current chunk, if it has one
+    named = False  # the current chunk already has its ---/+++ pair, a hunk, or a binary line
     for index, line in enumerate(lines):
         if hunk.active:
             hunk.consume(line)
@@ -337,19 +338,26 @@ def _split_chunks(text: str) -> list[str]:
         if line.startswith(_FILE_HEADERS):
             chunks.append([line])
             combined = line.startswith(_COMBINED_HEADERS)
+            section = line
             named = False
             continue
         if line.startswith("* Unmerged path "):
             raise DiffParseError("diff contains an unmerged path")
         if plain_only and line.startswith("Only in "):
             raise DiffParseError("diff omits the content of an unpaired file")
-        if plain_only and _is_binary_line(line):
-            chunks.append([line])
+        if _is_binary_line(line):
             named = True
+            if section and _section_owns_binary_line(section, line):
+                chunks[-1].append(line)
+                continue
+            chunks.append([line])
+            combined = False
+            section = ""
             continue
         if not combined and _is_plain_header(lines, index):
             if not chunks or named:
                 chunks.append([])
+                section = ""
             named = True
         elif line.startswith("@@") and chunks:
             if not combined:
@@ -374,6 +382,27 @@ def _is_plain_header(lines: list[str], index: int) -> bool:
 
 def _is_binary_line(line: str) -> bool:
     return line.startswith(_BINARY_PREFIX) and line.rstrip("\n").endswith(_BINARY_SUFFIX)
+
+
+def _section_owns_binary_line(section: str, line: str) -> bool:
+    """True when a binary line describes the file its section header already names.
+
+    Git repeats the header's two names verbatim, with ``/dev/null`` for a missing
+    side. Any other names belong to a standalone record from a plain diff.
+    """
+    body = line.rstrip("\n")[len(_BINARY_PREFIX) : -len(_BINARY_SUFFIX)]
+    if not body:  # combined diffs print a bare "Binary files differ"
+        return True
+    if not section.startswith(_GIT_HEADER):
+        return False
+    names = section.rstrip("\n")[len(_GIT_HEADER) :]
+    # Compare whole strings: a name may itself contain " and " or " b/". The two texts
+    # first differ right after the space that ends the left name.
+    split = len(os.path.commonprefix([body, names]))
+    if body == f"{names[:split]}and {names[split:]}" and names[:split].endswith(" "):
+        return True
+    left, right = _split_two_tokens(names)
+    return body in (f"/dev/null and {right}", f"{left} and /dev/null")
 
 
 def _parse_chunk(chunk: str) -> ChangedFile:

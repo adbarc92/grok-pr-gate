@@ -282,7 +282,7 @@ def _envelope(**overrides):
     return json.dumps({"is_error": False, "result": BODY} | overrides)
 
 
-@pytest.mark.parametrize("flag", [True, 1, "true", "false", "", [], {}], ids=repr)
+@pytest.mark.parametrize("flag", [True, 0, 0.0, 1, "true", "false", "", [], {}], ids=repr)
 def test_cli_only_a_false_error_flag_counts_as_success(monkeypatch, tmp_path, flag):
     _cli_run(monkeypatch, _envelope(is_error=flag))
     with pytest.raises(BackendError, match="reported an error"):
@@ -295,7 +295,7 @@ def test_cli_absent_or_false_error_flag_is_success(monkeypatch, tmp_path, flag):
     assert _cli(tmp_path)[1] == 0
 
 
-@pytest.mark.parametrize("flag", [True, 1, "true", "false", "", [], {}], ids=repr)
+@pytest.mark.parametrize("flag", [True, 0, 0.0, 1, "true", "false", "", [], {}], ids=repr)
 def test_worker_only_a_false_error_flag_counts_as_success(monkeypatch, tmp_path, flag):
     _cli_run(monkeypatch, _envelope(is_error=flag))
     report = run_worker(cwd=tmp_path, prompt="go", grok_bin="fake-grok")

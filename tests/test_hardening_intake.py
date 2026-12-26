@@ -162,6 +162,112 @@ def test_file_status_paths_and_counts(patch, path, status, counts, related):
     assert changed.paths == (path, *related)
 
 
+# --- mixed git and plain records ---------------------------------------------
+
+STANDALONE = "Binary files a/uv.lock and b/uv.lock differ\n"
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [
+        pytest.param([("x", _edit("x")), ("uv.lock", STANDALONE)], id="after-hunk"),
+        pytest.param([("uv.lock", STANDALONE), ("x", _edit("x"))], id="before-git-section"),
+        pytest.param(
+            [("x", _edit("x")), ("uv.lock", STANDALONE), ("y", _edit("y"))], id="between-sections"
+        ),
+        pytest.param(
+            [
+                ("x", "diff --git a/x b/x\nold mode 100644\nnew mode 100755\n"),
+                ("uv.lock", STANDALONE),
+            ],
+            id="after-mode-only-section",
+        ),
+        pytest.param(
+            [
+                ("x", "diff --git a/x b/x\nBinary files a/x and b/x differ\n"),
+                ("uv.lock", STANDALONE),
+                ("y", f"--- a/y\n+++ b/y\n{HUNK}"),
+            ],
+            id="after-git-binary-and-before-plain-file",
+        ),
+        pytest.param(
+            [
+                ("x", "diff --git a/x b/x\nBinary files a/x and b/x differ\n"),
+                ("uv.lock", f"--- a/uv.lock\n+++ b/uv.lock\n{HUNK}"),
+            ],
+            id="plain-file-after-git-binary",
+        ),
+        pytest.param(
+            [
+                ("x", "diff --cc x\nindex 1111111,2222222..3333333\nBinary files differ\n"),
+                ("uv.lock", STANDALONE),
+                ("y", f"--- a/y\n+++ b/y\n{HUNK}"),
+            ],
+            id="after-combined-binary",
+        ),
+    ],
+)
+def test_mixed_diff_keeps_every_record_in_its_own_chunk(parts):
+    bundle = parse_unified_diff("".join(text for _path, text in parts))
+    assert [(item.path, item.hunk_text) for item in bundle] == parts
+    assert all(item.related_paths == () for item in bundle)
+    assert bundle.floor_risk_tier == "gate_or_policy"
+
+
+@pytest.mark.parametrize(
+    ("section", "path", "status"),
+    [
+        pytest.param(
+            "diff --git a/x.bin b/x.bin\nindex 1111111..2222222 100644\n"
+            "Binary files a/x.bin and b/x.bin differ\n",
+            "x.bin",
+            "modified",
+            id="modified",
+        ),
+        pytest.param(
+            "diff --git a/x.bin b/x.bin\nnew file mode 100644\n"
+            "Binary files /dev/null and b/x.bin differ\n",
+            "x.bin",
+            "added",
+            id="added",
+        ),
+        pytest.param(
+            "diff --git a/x and y.bin b/x and y.bin\ndeleted file mode 100644\n"
+            "Binary files a/x and y.bin and /dev/null differ\n",
+            "x and y.bin",
+            "deleted",
+            id="deleted-name-contains-and",
+        ),
+        pytest.param(
+            "diff --git a/x and y.bin b/x and y.bin\nindex 1111111..2222222 100644\n"
+            "Binary files a/x and y.bin and b/x and y.bin differ\n",
+            "x and y.bin",
+            "modified",
+            id="modified-name-contains-and",
+        ),
+        pytest.param(
+            "diff --git a/p b/q b/z\nsimilarity index 90%\nrename from p b/q\nrename to z\n"
+            "Binary files a/p b/q and b/z differ\n",
+            "z",
+            "renamed",
+            id="rename-source-contains-b-prefix",
+        ),
+        pytest.param(
+            'diff --git "a/caf\\303\\251.bin" "b/caf\\303\\251.bin"\n'
+            'index 1111111..2222222 100644\n'
+            'Binary files "a/caf\\303\\251.bin" and "b/caf\\303\\251.bin" differ\n',
+            "café.bin",
+            "modified",
+            id="quoted",
+        ),
+    ],
+)
+def test_git_binary_line_is_not_duplicated_in_a_mixed_diff(section, path, status):
+    first, second = parse_unified_diff(section + STANDALONE).files
+    assert (first.path, first.status, first.hunk_text) == (path, status, section)
+    assert (second.path, second.status, second.hunk_text) == ("uv.lock", "modified", STANDALONE)
+
+
 # --- risk floor --------------------------------------------------------------
 
 
@@ -289,6 +395,9 @@ def test_lone_carriage_return_cannot_forge_a_file_header(monkeypatch, tmp_path, 
         pytest.param("Only in b: secret.py\n", id="unpaired-file"),
         pytest.param(f"--- a/x\n+++ b/x\n{HUNK}Only in b: y\n", id="unpaired-after-file"),
         pytest.param("Binary files a/x and y and b/x differ\n", id="ambiguous-binary"),
+        pytest.param(
+            _edit("z") + "Binary files a/x and y and b/x differ\n", id="ambiguous-binary-in-mixed"
+        ),
     ],
 )
 def test_malformed_or_incomplete_diffs_fail_closed(text):

@@ -182,6 +182,21 @@ def test_search_window_around_a_match_never_splits_a_character(tmp_path):
     assert match["text"].encode().decode() == match["text"]
 
 
+def test_search_splits_each_matching_file_once(monkeypatch, tmp_path):
+    many = "".join(f"hit {i}\nmiss\n" for i in range(1, 21))
+    (tmp_path / "many.txt").write_bytes(many.encode())
+    (tmp_path / "one.txt").write_bytes(b"miss\nmiss\nhit one\n")
+    (tmp_path / "none.txt").write_bytes(b"miss\n")
+    split = Mock(wraps=tools._split_lf)
+    monkeypatch.setattr(tools, "_split_lf", split)
+    matches = _jail(tmp_path).search_repo("^hit")
+    assert sorted(matches, key=lambda item: (item["path"], item["line"])) == [
+        *({"path": "many.txt", "line": 2 * i - 1, "text": f"hit {i}"} for i in range(1, 21)),
+        {"path": "one.txt", "line": 3, "text": "hit one"},
+    ]
+    assert sorted(call.args[0] for call in split.call_args_list) == [many, "miss\nmiss\nhit one\n"]
+
+
 @pytest.mark.parametrize(
     ("outcome", "message"),
     [

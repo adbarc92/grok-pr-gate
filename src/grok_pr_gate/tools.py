@@ -250,10 +250,16 @@ class RepoToolJail:
             texts = [text for _rel, text in batch]
             hits = _run_search(regex.pattern, texts, limit - len(matches), remaining)
             remaining -= time.monotonic() - started
+            # Hits arrive grouped by file, so one file's lines are held at a time.
+            split_index = -1
+            lines: list[str] = []
             for index, number, column in hits:
                 rel, text = batch[index]
-                line = _split_lf(text)[number - 1]
-                matches.append({"path": rel, "line": number, "text": _snippet(line, column)})
+                if index != split_index:
+                    lines = _split_lf(text)
+                    split_index = index
+                snippet = _snippet(lines[number - 1], column)
+                matches.append({"path": rel, "line": number, "text": snippet})
             if len(matches) >= limit:
                 break
         return matches

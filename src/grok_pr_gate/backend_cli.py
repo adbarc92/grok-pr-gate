@@ -255,8 +255,12 @@ def _looks_like_envelope(parsed: dict[str, Any]) -> bool:
 
 
 def _reports_error(envelope: dict[str, Any]) -> bool:
-    """Only an absent, null, or false ``is_error`` counts as success."""
-    return envelope.get("is_error") not in (None, False)
+    """Only an absent, null, or false ``is_error`` counts as success.
+
+    Identity, not equality: ``0 == False``, so a malformed numeric flag would pass.
+    """
+    flag = envelope.get("is_error")
+    return not (flag is None or flag is False)
 
 
 def _finite_cost(value: Any) -> float | None:
